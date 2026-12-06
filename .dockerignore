@@ -1,0 +1,7 @@
+.git
+.idea
+.env
+target
+frontend
+README.md
+AGENTS.md
