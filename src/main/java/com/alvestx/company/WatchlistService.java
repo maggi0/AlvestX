@@ -21,7 +21,7 @@ public class WatchlistService {
     }
 
     public List<WatchlistSecurity> list(Boolean activeOnly) {
-        String filter = Boolean.TRUE.equals(activeOnly) ? " WHERE w.active = TRUE" : "";
+        String filter = Boolean.TRUE.equals(activeOnly) ? " WHERE w.active = TRUE AND s.is_active = TRUE" : "";
         return jdbc.query("""
                 SELECT w.id, s.id AS security_id, w.active, s.ticker, s.exchange, s.currency, c.legal_name, c.sec_cik,
                        price.observation_date, price.close, price.provider AS price_provider, price.quality_status
@@ -43,12 +43,15 @@ public class WatchlistService {
         SecCompanyRecord company = resolve(ticker, exchange);
         Long companyId = jdbc.queryForObject("""
                 INSERT INTO companies(sec_cik, legal_name) VALUES (?, ?)
-                ON CONFLICT(sec_cik) DO UPDATE SET legal_name = EXCLUDED.legal_name, updated_at = now()
+                ON CONFLICT(sec_cik) DO UPDATE SET legal_name = EXCLUDED.legal_name, updated_at = now(),
+                    universe_status = CASE WHEN companies.universe_status = 'INACTIVE' THEN 'DISCOVERED' ELSE companies.universe_status END,
+                    universe_last_seen_at = now()
                 RETURNING id
                 """, Long.class, company.cik(), company.name());
         Long securityId = jdbc.query("""
                 INSERT INTO securities(company_id, ticker, exchange) VALUES (?, ?, ?)
-                ON CONFLICT(ticker, exchange) DO NOTHING RETURNING id
+                ON CONFLICT(ticker, exchange) DO UPDATE SET is_active = TRUE, inactive_at = NULL, last_seen_at = now()
+                WHERE securities.company_id = EXCLUDED.company_id RETURNING id
                 """, rs -> rs.next() ? rs.getLong(1) : null, companyId, company.ticker(), company.exchange());
         if (securityId == null) {
             SecurityMapping existing = jdbc.queryForObject("SELECT id, company_id FROM securities WHERE ticker = ? AND exchange = ?",

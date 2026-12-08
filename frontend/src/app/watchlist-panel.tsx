@@ -5,6 +5,7 @@ import { Plus, RefreshCw, Trash2 } from "lucide-react";
 
 type WatchlistItem = {
   id: number;
+  securityId: number;
   ticker: string;
   exchange: string;
   companyName: string;
@@ -107,7 +108,7 @@ export default function WatchlistPanel() {
       <table><thead><tr><th>COMPANY</th><th>EXCHANGE</th><th>LATEST EOD PRICE</th><th>STATE</th><th>ACTIONS</th></tr></thead>
         <tbody>
           {items.map((item) => <tr key={item.id} className={!item.active ? "inactive-row" : ""}>
-            <td><a className="company-detail-link" href={`/stocks/${item.id}`}><div className="company-cell"><span className="ticker-icon">{item.ticker.slice(0, 1)}</span><span><b>{item.ticker}</b><small>{item.companyName} · CIK {item.secCik}</small></span></div></a></td>
+            <td><a className="company-detail-link" href={`/stocks/${item.securityId}`}><div className="company-cell"><span className="ticker-icon">{item.ticker.slice(0, 1)}</span><span><b>{item.ticker}</b><small>{item.companyName} · CIK {item.secCik}</small></span></div></a></td>
             <td>{item.exchange}</td>
             <td className="price">{item.latestClose == null ? <span className="unavailable">Not collected</span> : <><b>{new Intl.NumberFormat("en-US", { style: "currency", currency: item.currency }).format(item.latestClose)}</b><small className="price-date">{item.latestPriceDate} · {item.priceProvider}</small></>}</td>
             <td><span className={`watchlist-state ${item.active ? "is-active" : "is-paused"}`}>{item.active ? "Active" : "Paused"}</span></td>

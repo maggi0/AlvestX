@@ -13,26 +13,24 @@ import org.springframework.stereotype.Component;
 /** Historical REST-only Alpaca adapter. It intentionally has no streaming or intraday polling API. */
 @Component
 public class AlpacaOptionsDataProvider {
+    private static final String HISTORICAL_BARS_FEED_TYPE = "not_reported";
     private final ProviderHttp http;
     private final String key;
     private final String secret;
-    private final String feed;
     private final String marketDataBase;
     private final String tradingBase;
 
     public AlpacaOptionsDataProvider(ProviderHttp http,
             @Value("${providers.alpaca.api-key:}") String key,
             @Value("${providers.alpaca.api-secret:}") String secret,
-            @Value("${providers.alpaca.options-feed:indicative}") String feed,
             @Value("${providers.alpaca.market-data-base:https://data.alpaca.markets}") String marketDataBase,
             @Value("${providers.alpaca.trading-base:https://paper-api.alpaca.markets/v2}") String tradingBase) {
-        this.http = http; this.key = key; this.secret = secret; this.feed = feed.toLowerCase(java.util.Locale.ROOT);
+        this.http = http; this.key = key; this.secret = secret;
         this.marketDataBase = marketDataBase; this.tradingBase = normalizeTradingBase(tradingBase);
-        if (!this.feed.equals("indicative") && !this.feed.equals("opra")) throw new IllegalArgumentException("ALPACA_OPTIONS_FEED must be indicative or opra");
     }
 
     public boolean isConfigured() { return !key.isBlank() && !secret.isBlank(); }
-    public String feed() { return feed; }
+    public String historicalBarsFeedType() { return HISTORICAL_BARS_FEED_TYPE; }
     public String tradingHost() { return java.net.URI.create(tradingBase).getHost(); }
     private static String normalizeTradingBase(String value) {
         String base = value.replaceAll("/+\\z", "");
@@ -61,14 +59,17 @@ public class AlpacaOptionsDataProvider {
     public Map<String, JsonNode> dailyBars(List<String> symbols, String date) {
         Map<String, JsonNode> result = new LinkedHashMap<>();
         java.time.LocalDate expectedDate=java.time.LocalDate.parse(date);
+        java.time.ZoneId marketZone=java.time.ZoneId.of("America/New_York");
+        String startTime=expectedDate.atStartOfDay(marketZone).toInstant().toString();
+        String endTime=expectedDate.plusDays(1).atStartOfDay(marketZone).toInstant().toString();
         java.util.Set<String> requested=java.util.Set.copyOf(symbols);
-        for (int start = 0; start < symbols.size(); start += 100) {
-            List<String> batch = symbols.subList(start, Math.min(start + 100, symbols.size()));
+        for (int offset = 0; offset < symbols.size(); offset += 100) {
+            List<String> batch = symbols.subList(offset, Math.min(offset + 100, symbols.size()));
             String token = null;
             do {
                 Map<String, String> params = new LinkedHashMap<>();
                 params.put("symbols", String.join(",", batch)); params.put("timeframe", "1Day");
-                params.put("start", date); params.put("end", date); params.put("limit", "10000"); params.put("feed", feed);
+                params.put("start", startTime); params.put("end", endTime); params.put("limit", "10000");
                 if (token != null) params.put("page_token", token);
                 JsonNode response = http.get("ALPACA", marketDataBase + "/v1beta1/options/bars?" + query(params), "options-daily-bars", headers());
                 JsonNode bars = response.path("bars");

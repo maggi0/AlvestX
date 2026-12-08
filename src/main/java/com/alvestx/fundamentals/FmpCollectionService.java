@@ -60,7 +60,7 @@ public class FmpCollectionService {
         }
         List<Security> active = jdbc.query("""
                 SELECT s.id, s.ticker FROM watchlist_items w JOIN securities s ON s.id = w.security_id
-                WHERE w.active = TRUE ORDER BY s.ticker
+                WHERE w.active = TRUE AND s.is_active = TRUE ORDER BY s.ticker
                 """, (rs, row) -> new Security(rs.getLong("id"), rs.getString("ticker")));
         Timestamp dayStart = Timestamp.from(today.atStartOfDay(NEW_YORK).toInstant());
         List<String> errors = new ArrayList<>();
@@ -108,7 +108,7 @@ public class FmpCollectionService {
         }
         List<Long> companyIds = jdbc.query("""
                 SELECT DISTINCT s.company_id FROM watchlist_items w JOIN securities s ON s.id = w.security_id
-                WHERE w.active = TRUE
+                WHERE w.active = TRUE AND s.is_active = TRUE
                 """, (rs, row) -> rs.getLong(1));
         for (Long companyId : companyIds) try { conflicts.detectCompanyConflicts(companyId); }
         catch (Exception e) { errors.add("Conflict check for company " + companyId + ": " + safeMessage(e)); }

@@ -19,8 +19,9 @@ public class ResearchDataController {
     public List<Map<String, Object>> data(@RequestParam String view,
             @RequestParam(required = false) String ticker,
             @RequestParam(required = false) Long securityId,
-            @RequestParam(defaultValue = "50") int limit) {
-        int bounded = Math.max(1, Math.min(limit, 200));
+            @RequestParam(defaultValue = "50") int limit,
+            @RequestParam(defaultValue = "quarterly") String period) {
+        int bounded = Math.max(1, Math.min(limit, "financial-statements".equals(view) ? 1000 : 200));
         String symbol = ticker == null || ticker.isBlank() ? null : ticker.trim().toUpperCase(java.util.Locale.ROOT);
         return switch (view) {
             case "prices" -> query("""
@@ -55,6 +56,7 @@ public class ResearchDataController {
                     WHERE (CAST(? AS varchar) IS NULL OR s.ticker = ?)
                       AND (CAST(? AS bigint) IS NULL OR s.id = ?) ORDER BY x.publication_date DESC NULLS LAST, x.reporting_period_end DESC LIMIT ?
                     """, symbol, securityId, bounded);
+            case "financial-statements" -> financialStatements(symbol, securityId, bounded, period);
             case "fundamentals" -> query("""
                     SELECT s.ticker AS "ticker", f.metric_key AS "metric", f.value_numeric AS "value",
                            f.value_text AS "textValue", f.currency AS "currency", f.unit AS "unit",
@@ -128,6 +130,15 @@ public class ResearchDataController {
                     FROM latest o JOIN option_contracts c ON c.id=o.option_contract_id JOIN securities s ON s.id=o.security_id
                     GROUP BY s.ticker,o.observation_date,o.provider,o.feed_type ORDER BY o.observation_date DESC LIMIT ?
                     """, symbol, securityId, bounded);
+            case "option-contracts" -> query("""
+                    SELECT c.underlying_ticker AS "ticker",c.contract_symbol AS "contractSymbol",c.option_type AS "optionType",
+                      c.strike_price AS "strike",c.expiration_date AS "expirationDate",c.contract_status AS "status",
+                      c.exercise_style AS "exerciseStyle",c.multiplier AS "multiplier",c.open_interest AS "openInterest",
+                      c.open_interest_date AS "openInterestDate",c.provider AS "provider",c.metadata_retrieved_at AS "metadataRetrievedAt"
+                    FROM option_contracts c
+                    WHERE (CAST(? AS varchar) IS NULL OR c.underlying_ticker=?) AND (CAST(? AS bigint) IS NULL OR c.security_id=?)
+                    ORDER BY c.expiration_date,c.strike_price,c.option_type,c.contract_symbol LIMIT ?
+                    """, symbol, securityId, bounded);
             case "options-concentration" -> query("""
                     WITH latest AS (SELECT DISTINCT ON(o.option_contract_id,o.observation_date,o.feed_type) o.* FROM option_daily_observations o
                       ORDER BY o.option_contract_id,o.observation_date,o.feed_type,o.retrieved_at DESC)
@@ -139,36 +150,6 @@ public class ResearchDataController {
                     GROUP BY s.ticker,o.observation_date,c.expiration_date,c.option_type,c.strike_price,o.feed_type,o.provider
                     ORDER BY o.observation_date DESC,sum(o.daily_volume) DESC NULLS LAST LIMIT ?
                     """, symbol, securityId, bounded);
-            case "short-volume" -> query("""
-                    WITH latest AS (SELECT DISTINCT ON(v.security_id,v.trading_date,v.market_code,v.reporting_facility) v.*
-                      FROM daily_short_sale_volume v ORDER BY v.security_id,v.trading_date,v.market_code,v.reporting_facility,v.retrieved_at DESC),
-                    history AS (SELECT v.*,lag(v.short_volume) OVER w AS prior_volume,
-                        avg(v.short_volume) OVER (w ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS rolling_5_day_average
-                      FROM latest v WINDOW w AS (PARTITION BY v.security_id,v.market_code,v.reporting_facility ORDER BY v.trading_date))
-                    SELECT s.ticker AS "ticker",h.trading_date AS "tradingDate",h.market_code AS "market",h.reporting_facility AS "reportingFacility",
-                      h.short_volume AS "shortVolume",h.short_exempt_volume AS "shortExemptVolume",h.total_volume AS "totalVolume",
-                      h.short_volume_ratio AS "shortVolumeRatio",h.short_exempt_ratio AS "shortExemptRatio",
-                      'CALCULATED_SHORT_VOLUME_DIVIDED_BY_TOTAL_VOLUME' AS "ratioCalculation",
-                      h.short_volume-h.prior_volume AS "changeFromPreviousTradingDay",h.rolling_5_day_average AS "rolling5DayAverage",
-                      'CALCULATED_PER_MARKET_AND_REPORTING_FACILITY' AS "rollingAverageCalculation",
-                      h.provider AS "provider",h.retrieved_at AS "retrievedAt",h.quality_status AS "quality",h.source_record_id AS "sourceRecordId"
-                    FROM history h JOIN securities s ON s.id=h.security_id
-                    WHERE (CAST(? AS varchar) IS NULL OR s.ticker=?) AND (CAST(? AS bigint) IS NULL OR s.id=?)
-                    ORDER BY h.trading_date DESC,s.ticker,h.market_code,h.reporting_facility LIMIT ?
-                    """, symbol, securityId, bounded);
-            case "short-interest" -> query("""
-                    WITH latest AS (SELECT DISTINCT ON(i.security_id,i.settlement_date,i.market_class_code) i.* FROM short_interest_observations i
-                      ORDER BY i.security_id,i.settlement_date,i.market_class_code,i.retrieved_at DESC)
-                    SELECT s.ticker AS "ticker",s.exchange AS "exchange",i.settlement_date AS "settlementDate",i.publication_date AS "publicationDate",
-                      i.market_class_code AS "marketClass",i.current_short_interest AS "shortInterestShares",i.previous_short_interest AS "previousShortInterestShares",
-                      i.change_shares AS "changeShares",i.change_percent AS "changePercent",i.average_daily_volume AS "averageDailyVolume",
-                      CASE WHEN i.raw_payload->>'changePreviousNumber' IS NOT NULL THEN 'FINRA_REPORTED' ELSE 'CALCULATED_FROM_CURRENT_AND_PREVIOUS' END AS "changeSource",
-                      i.days_to_cover AS "daysToCover",i.revision_flag AS "revisionFlag",i.provider AS "provider",i.retrieved_at AS "retrievedAt",
-                      i.quality_status AS "quality",i.source_record_id AS "sourceRecordId"
-                    FROM latest i JOIN securities s ON s.id=i.security_id
-                    WHERE (CAST(? AS varchar) IS NULL OR s.ticker=?) AND (CAST(? AS bigint) IS NULL OR s.id=?)
-                    ORDER BY i.settlement_date DESC,i.retrieved_at DESC LIMIT ?
-                    """, symbol, securityId, bounded);
             case "conflicts" -> query("""
                     SELECT s.ticker AS "ticker", s.exchange AS "exchange", c.metric_key AS "metric",
                            c.reporting_period_end AS "reportingPeriodEnd", c.provider_a AS "providerA", c.value_a AS "valueA",
@@ -179,6 +160,69 @@ public class ResearchDataController {
                     """, symbol, securityId, bounded);
             default -> throw new IllegalArgumentException("Unsupported research data view: " + view);
         };
+    }
+
+    private List<Map<String, Object>> financialStatements(String ticker, Long securityId, int limit, String period) {
+        String selection = period == null ? "quarterly" : period.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!java.util.Set.of("quarterly", "annual", "ttm").contains(selection)) {
+            throw new IllegalArgumentException("Financial statement period must be quarterly, annual, or ttm");
+        }
+        return jdbc.queryForList("""
+                WITH filtered AS (
+                    SELECT m.*, s.ticker
+                    FROM normalized_financial_metrics m JOIN securities s ON s.company_id = m.company_id
+                    WHERE (CAST(? AS varchar) IS NULL OR s.ticker = ?)
+                      AND (CAST(? AS bigint) IS NULL OR s.id = ?)
+                      AND ((? = 'quarterly' AND (m.period_type = 'QUARTERLY' OR
+                              (m.period_type = 'INSTANT' AND m.form_type IN ('10-Q', '10-Q/A', '10-K', '10-K/A'))))
+                        OR (? = 'annual' AND (m.period_type = 'ANNUAL' OR
+                              (m.period_type = 'INSTANT' AND m.form_type IN ('10-K', '10-K/A'))))
+                        OR (? = 'ttm' AND m.period_type IN ('TTM', 'INSTANT')))
+                ), conflicts AS (
+                    SELECT company_id, canonical_metric, period_type, period_start, period_end, accession_number,
+                           context_dimensions->'dimensions' AS dimensions,
+                           COUNT(DISTINCT value) AS distinct_values, COUNT(DISTINCT currency) AS distinct_currencies,
+                           COUNT(DISTINCT unit) AS distinct_units
+                    FROM filtered
+                    WHERE accession_number IS NOT NULL AND is_calculated = FALSE
+                    GROUP BY company_id, canonical_metric, period_type, period_start, period_end, accession_number,
+                             context_dimensions->'dimensions'
+                ), latest AS (
+                    SELECT f.*, c.distinct_values, c.distinct_currencies, c.distinct_units,
+                           ROW_NUMBER() OVER (PARTITION BY f.company_id, f.canonical_metric, f.period_type, f.period_start, f.period_end,
+                               f.context_dimensions->'dimensions'
+                               ORDER BY f.filing_date DESC NULLS LAST, f.retrieved_at DESC, f.id DESC) AS version_rank
+                    FROM filtered f
+                    LEFT JOIN conflicts c ON c.company_id = f.company_id AND c.canonical_metric = f.canonical_metric
+                        AND c.period_type = f.period_type AND c.period_start IS NOT DISTINCT FROM f.period_start
+                        AND c.period_end = f.period_end AND c.accession_number = f.accession_number
+                        AND c.dimensions IS NOT DISTINCT FROM f.context_dimensions->'dimensions'
+                ), limited AS (
+                    SELECT latest.*, ROW_NUMBER() OVER (PARTITION BY company_id, canonical_metric, period_type,
+                            context_dimensions->'dimensions'
+                        ORDER BY period_end DESC, filing_date DESC NULLS LAST) AS period_rank
+                    FROM latest WHERE version_rank = 1
+                )
+                SELECT ticker AS "ticker", statement_name AS "statement", canonical_metric AS "metric",
+                       metric_label AS "metricLabel",
+                       CASE WHEN COALESCE(distinct_values, 1) > 1 OR COALESCE(distinct_currencies, 1) > 1 OR COALESCE(distinct_units, 1) > 1
+                           THEN NULL ELSE value END AS "value",
+                       CASE WHEN COALESCE(distinct_values, 1) > 1 OR COALESCE(distinct_currencies, 1) > 1 OR COALESCE(distinct_units, 1) > 1
+                           THEN NULL ELSE value::text END AS "valueExact",
+                       unit AS "unit", currency AS "currency", period_start AS "periodStart", period_end AS "periodEnd",
+                       period_kind AS "periodKind", period_type AS "periodType", fiscal_year AS "fiscalYear",
+                       fiscal_period AS "fiscalPeriod", form_type AS "form", filing_date AS "filingDate",
+                       accession_number AS "accession", source_url AS "sourceUrl", provider AS "provider", taxonomy AS "taxonomy",
+                       concept AS "concept", context_dimensions AS "contextDimensions", source_fact_refs AS "sourceFactRefs", calculation_formula AS "formula",
+                       is_calculated AS "calculated",
+                       CASE WHEN COALESCE(distinct_values, 1) > 1 OR COALESCE(distinct_currencies, 1) > 1 OR COALESCE(distinct_units, 1) > 1
+                           THEN 'CONFLICTING_MAPPING' ELSE quality_status END AS "quality"
+                FROM limited
+                WHERE period_rank <= CASE WHEN ? = 'annual' THEN 3 ELSE 8 END
+                ORDER BY CASE statement_name WHEN 'income' THEN 1 WHEN 'balance' THEN 2 WHEN 'cashflow' THEN 3 ELSE 4 END,
+                         period_end DESC, canonical_metric
+                LIMIT ?
+                """, ticker, ticker, securityId, securityId, period, period, period, period, limit);
     }
 
     private List<Map<String, Object>> query(String sql, String ticker, Long securityId, int limit) {

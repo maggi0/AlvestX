@@ -26,7 +26,7 @@ public class IngestionController {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("message", "A collection run is already queued or running"));
         }
-        return ResponseEntity.accepted().body(Map.of("message", "Collection run queued for SEC, Tiingo, and FMP; Tiingo checks the latest trading date, and FMP uses the closed-day setting when configured"));
+        return ResponseEntity.accepted().body(Map.of("message", "Collection run queued for SEC, Tiingo, FMP, and Alpaca; Tiingo checks the latest trading date, Alpaca waits for its EOD availability buffer, and FMP uses the closed-day setting when configured"));
     }
 
     @GetMapping({"/api/ingestion/runs","/api/admin/data-ingestion/jobs"})

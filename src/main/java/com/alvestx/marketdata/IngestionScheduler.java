@@ -19,21 +19,18 @@ public class IngestionScheduler {
     private final DailyCollectionService prices;
     private final FmpCollectionService fmp;
     private final AlpacaOptionsCollectionService options;
-    private final FinraCollectionService finra;
     private final TaskScheduler taskScheduler;
     private final boolean collectOnClosedDays;
     private final AtomicBoolean secRunning = new AtomicBoolean();
     private final AtomicBoolean pricesRunning = new AtomicBoolean();
     private final AtomicBoolean fmpRunning = new AtomicBoolean();
     private final AtomicBoolean eodRunning = new AtomicBoolean();
-    private final AtomicBoolean shortInterestRunning = new AtomicBoolean();
     private final AtomicBoolean manualRequestPending = new AtomicBoolean();
 
     public IngestionScheduler(SecIngestionService sec, DailyCollectionService prices, FmpCollectionService fmp,
-            AlpacaOptionsCollectionService options, FinraCollectionService finra,
-            TaskScheduler taskScheduler,
+            AlpacaOptionsCollectionService options, TaskScheduler taskScheduler,
             @Value("${ingestion.schedule.collect-on-closed-days:${TIINGO_COLLECT_ON_CLOSED_DAYS:false}}") boolean collectOnClosedDays) {
-        this.sec = sec; this.prices = prices; this.fmp = fmp; this.options=options; this.finra=finra; this.taskScheduler = taskScheduler;
+        this.sec = sec; this.prices = prices; this.fmp = fmp; this.options=options; this.taskScheduler = taskScheduler;
         this.collectOnClosedDays = collectOnClosedDays;
     }
 
@@ -58,11 +55,8 @@ public class IngestionScheduler {
             initialDelayString = "${ingestion.schedule.eod-initial-delay:PT10M}")
     public void collectEndOfDayData() {
         log.info("EOD provider poll triggered (market-close gate and availability buffer are evaluated by each collection service)");
-        runOnce("EOD Alpaca/FINRA", eodRunning, () -> { options.collect(); finra.collectDailyVolume(); });
+        runOnce("EOD Alpaca", eodRunning, options::collect);
     }
-
-    @Scheduled(cron = "${ingestion.schedule.finra-short-interest-cron:0 50 17 * * MON-FRI}", zone = "America/New_York")
-    public void collectShortInterest() { runOnce("FINRA short interest", shortInterestRunning, finra::checkShortInterest); }
 
     @EventListener(ApplicationReadyEvent.class)
     public void collectOnStartup() {
@@ -71,7 +65,7 @@ public class IngestionScheduler {
     }
 
     public boolean requestImmediateCollection() {
-        if (secRunning.get() || pricesRunning.get() || fmpRunning.get() ||
+        if (secRunning.get() || pricesRunning.get() || fmpRunning.get() || eodRunning.get() ||
                 !manualRequestPending.compareAndSet(false, true)) {
             log.info("Rejecting manual collection request: another collection is queued or running");
             return false;
@@ -81,11 +75,12 @@ public class IngestionScheduler {
                 try {
                     log.info("Running manually requested ingestion; forcing Tiingo price collection for the latest trading date");
                     collectAll(true);
+                    runOnce("EOD Alpaca", eodRunning, options::collect);
                 } finally {
                     manualRequestPending.set(false);
                 }
             }, Instant.now());
-            log.info("Queued manual collection for SEC, Tiingo, and FMP");
+            log.info("Queued manual collection for SEC, Tiingo, FMP, and Alpaca");
             return true;
         } catch (RuntimeException e) {
             manualRequestPending.set(false);
@@ -96,7 +91,7 @@ public class IngestionScheduler {
     public boolean requestProviderCollection(String provider) {
         AtomicBoolean running=switch(provider.toUpperCase(java.util.Locale.ROOT)) {
             case "FMP" -> fmpRunning;
-            case "ALPACA","FINRA" -> eodRunning;
+            case "ALPACA" -> eodRunning;
             default -> throw new IllegalArgumentException("Unsupported provider: "+provider);
         };
         if(!running.compareAndSet(false,true))return false;
@@ -106,7 +101,6 @@ public class IngestionScheduler {
                     switch(provider.toUpperCase(java.util.Locale.ROOT)) {
                         case "FMP" -> fmp.collectSupplementaryFundamentals();
                         case "ALPACA" -> options.collect();
-                        case "FINRA" -> { finra.collectDailyVolume(); finra.checkShortInterest(); }
                     }
                 } catch(Exception e) { log.error("Manual {} ingestion failed",provider,e); }
                 finally { running.set(false); }

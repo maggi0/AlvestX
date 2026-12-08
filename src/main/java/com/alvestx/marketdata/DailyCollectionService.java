@@ -160,6 +160,7 @@ public class DailyCollectionService {
         return jdbc.query("""
                 SELECT min(state.observation_date) FROM provider_collection_state state
                 JOIN watchlist_items w ON w.security_id = state.security_id AND w.active = TRUE
+                JOIN securities s ON s.id = state.security_id AND s.is_active = TRUE
                 WHERE state.provider = 'TIINGO' AND state.status IN ('PENDING', 'FAILED') AND state.observation_date >= ?
                 """, rs -> rs.next() && rs.getDate(1) != null ? rs.getDate(1).toLocalDate() : null, Date.valueOf(oldestAllowed));
     }
@@ -188,7 +189,7 @@ public class DailyCollectionService {
     List<Security> activeSecurities() {
         return jdbc.query("""
                 SELECT s.id, s.ticker, s.currency FROM watchlist_items w JOIN securities s ON s.id = w.security_id
-                WHERE w.active = TRUE ORDER BY s.ticker
+                WHERE w.active = TRUE AND s.is_active = TRUE ORDER BY s.ticker
                 """, (rs, row) -> new Security(rs.getLong("id"), rs.getString("ticker"), rs.getString("currency").trim()));
     }
 

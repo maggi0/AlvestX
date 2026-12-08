@@ -3,8 +3,8 @@ import WatchlistPanel from "./watchlist-panel";
 import DataReviewPanel from "./data-review-panel";
 
 const nav = [
-  { title: "Workspace", links: [{ name: "Dashboard", icon: LayoutDashboard, active: true }, { name: "Discover", icon: Telescope }, { name: "Screener", icon: Search }] },
-  { title: "Research", links: [{ name: "Collected data", icon: BarChart3 }, { name: "AI agents", icon: Sparkles }, { name: "Portfolio", icon: BriefcaseBusiness }, { name: "Risk analytics", icon: ShieldCheck }] },
+  { title: "Workspace", links: [{ name: "Dashboard", icon: LayoutDashboard, active: true, href: "/" }, { name: "Discover", icon: Telescope, href: "/screener" }, { name: "Screener", icon: Search, href: "/screener" }] },
+  { title: "Research", links: [{ name: "Collected data", icon: BarChart3, href: "#data-review" }, { name: "AI agents", icon: Sparkles, href: "#" }, { name: "Portfolio", icon: BriefcaseBusiness, href: "#" }, { name: "Risk analytics", icon: ShieldCheck, href: "#" }] },
 ];
 
 export default function Home() {
@@ -12,7 +12,7 @@ export default function Home() {
     <aside className="sidebar">
       <a className="brand" href="#"><span className="brand-mark">A</span><span>alvest<span className="brand-x">X</span><small>INVESTMENT INTELLIGENCE</small></span></a>
       <div className="workspace-switch"><span className="workspace-icon">P</span><span>Personal workspace<small>Research environment</small></span><ChevronDown size={15}/></div>
-      <nav>{nav.map((section) => <section key={section.title}><p className="nav-label">{section.title}</p>{section.links.map(({ name, icon: Icon, active }) => <a key={name} className={`nav-link ${active ? "active" : ""}`} href={name === "Collected data" ? "#data-review" : "#"}><Icon size={17}/>{name}{name === "AI agents" && <span className="soon">SOON</span>}</a>)}</section>)}</nav>
+      <nav>{nav.map((section) => <section key={section.title}><p className="nav-label">{section.title}</p>{section.links.map(({ name, icon: Icon, active, href }) => <a key={name} className={`nav-link ${active ? "active" : ""}`} href={href}><Icon size={17}/>{name}{name === "AI agents" && <span className="soon">SOON</span>}</a>)}</section>)}</nav>
       <div className="sidebar-bottom"><a className="nav-link" href="#"><Settings2 size={17}/>Settings</a><a className="nav-link" href="#"><CircleHelp size={17}/>Help & feedback</a><div className="profile"><div className="avatar">AX</div><span>Researcher<small>Personal account</small></span><ChevronDown size={15}/></div></div>
     </aside>
     <section className="main-area">

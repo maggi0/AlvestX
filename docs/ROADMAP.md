@@ -7,7 +7,8 @@
 - [ ] Run builds in a tool-enabled environment and add PostgreSQL-backed integration coverage.
 
 ## Phase 2 — Focused daily collection (in progress)
-- [x] Empty-by-default active watchlist with SEC CIK/exchange mapping; no market-wide scan.
+- [x] Empty-by-default active watchlist and a separate SEC CIK/exchange market-wide universe; user watchlist membership does not control universe ingestion.
+- [x] Streamed SEC CompanyFacts bulk archive ingestion with ETag caching, per-CIK checkpoints, retryable failures, and shared SEC request pacing.
 - [x] SEC submissions/XBRL adapter, Tiingo daily EOD adapter, optional plan-configured FMP adapter.
 - [x] Provider attempt accounting, run records, retry/pacing, date-aware idempotence, trading calendar, and observed-data UI.
 - [x] Mocked provider response and US trading calendar unit tests.
@@ -16,10 +17,12 @@
 - [ ] Extend Form 4 extraction to derivative transactions and validate fixtures against filing variants.
 
 ## Phase 3 — Research and discovery
-- [ ] Normalize statement concepts and calculate reproducible ratios with period-aware comparisons.
+- [x] Normalize standard SEC CompanyFacts statement concepts and calculate reproducible period-aware ratios; custom filing concepts and segments remain Stage 2.
 - [ ] Technical indicators from persisted daily prices.
 - [ ] Configurable factor scoring with values, dates, weights, and missingness.
-- [ ] Screener and company research view.
+- [x] Precomputed normalized SEC metric projection, metric registry, validated nested-filter API, pagination/sorting, CSV export, and market-wide screener UI.
+- [ ] Market-wide market-data provider, price freshness, and valuation metrics; current price integration is watchlist-only.
+- [ ] Saved screens/presets and point-in-time historical screening.
 
 ## Phase 4 — Portfolio and risk
 - [ ] Transaction-sourced portfolios, holdings/cash, realized/unrealized returns, dividends.

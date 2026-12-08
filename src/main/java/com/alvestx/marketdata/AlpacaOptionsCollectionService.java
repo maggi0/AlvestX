@@ -45,16 +45,16 @@ public class AlpacaOptionsCollectionService {
     public void collect() {
         if (!provider.isConfigured()) { long run=audit.start("ALPACA","eod-options"); audit.finish(run,"SKIPPED",0,0,"ALPACA_API_KEY and ALPACA_API_SECRET are not configured"); log.warn("Skipping Alpaca options collection: API key or secret is not configured"); return; }
         LocalDate date = latestReadyTradingDate(); if (date == null) return;
-        List<Security> securities = jdbc.query("SELECT s.id,s.ticker FROM watchlist_items w JOIN securities s ON s.id=w.security_id WHERE w.active=true ORDER BY s.ticker",
+        List<Security> securities = jdbc.query("SELECT s.id,s.ticker FROM watchlist_items w JOIN securities s ON s.id=w.security_id WHERE w.active=true AND s.is_active=true ORDER BY s.ticker",
                 (rs,n)->new Security(rs.getLong(1),rs.getString(2)));
         if (securities.isEmpty()) log.info("Skipping Alpaca options data requests: no active watchlist securities; targetDate={}", date);
         long run=audit.start("ALPACA","eod-options-"+date); int inserted=0,checked=0; List<String> errors=new ArrayList<>(); List<String> noData=new ArrayList<>();
-        log.info("Starting Alpaca EOD options collection targetDate={} feed={} tradingHost={} activeSecurities={} dte={}..{} strikeBand={} maxContracts={}",date,provider.feed(),provider.tradingHost(),securities.size(),minDte,maxDte,strikeBand,maxContracts);
+        log.info("Starting Alpaca EOD options collection targetDate={} feedType={} tradingHost={} activeSecurities={} dte={}..{} strikeBand={} maxContracts={}",date,provider.historicalBarsFeedType(),provider.tradingHost(),securities.size(),minDte,maxDte,strikeBand,maxContracts);
         for (Security security : securities) {
             checked++;
             List<LocalDate> dates=jdbc.query("""
                 SELECT observation_date FROM eod_provider_collection_state WHERE provider='ALPACA' AND dataset='options'
-                  AND security_id=? AND status IN ('PENDING','FAILED') AND observation_date>=?
+                  AND security_id=? AND status IN ('PENDING','FAILED','NO_DATA') AND observation_date>=?
                 UNION SELECT ? ORDER BY observation_date
                 """,(rs,n)->rs.getDate(1).toLocalDate(),security.id(),Date.valueOf(date.minusDays(7)),Date.valueOf(date));
             for(LocalDate observationDate:dates) try { int securityInserted=collectSecurity(security,observationDate,noData); inserted+=securityInserted; log.info("Alpaca EOD options processed ticker={} observationDate={} inserted={}",security.ticker(),observationDate,securityInserted); }
@@ -70,7 +70,7 @@ public class AlpacaOptionsCollectionService {
         String priorStatus=jdbc.query("SELECT status FROM eod_provider_collection_state WHERE provider='ALPACA' AND dataset='options' AND security_id=? AND observation_date=?",
                 rs->rs.next()?rs.getString(1):null,security.id(),Date.valueOf(date));
         if ("SUCCEEDED".equals(priorStatus)) return 0;
-        if ("NO_DATA".equals(priorStatus)) { noData.add(security.ticker()+" "+date+": previous run found no contracts in the configured selection window"); return 0; }
+        if ("NO_DATA".equals(priorStatus)) log.info("Retrying Alpaca options collection previously marked NO_DATA ticker={} observationDate={}",security.ticker(),date);
         state(security.id(),date,"PENDING",null);
         var price=jdbc.query("SELECT close,observation_date FROM daily_prices WHERE security_id=? AND observation_date<=? AND close IS NOT NULL ORDER BY observation_date DESC LIMIT 1",
                 rs->rs.next()?new Underlying(rs.getBigDecimal(1),rs.getDate(2).toLocalDate()):null,security.id(),Date.valueOf(date));
@@ -82,7 +82,7 @@ public class AlpacaOptionsCollectionService {
         for(JsonNode c:selected) saveContract(security,c);
         List<String> symbols=selected.stream().map(c->c.path("symbol").asText()).toList();
         Map<String,JsonNode> bars=provider.dailyBars(symbols,date.toString());
-        log.info("Alpaca EOD historical bars response ticker={} observationDate={} contractsSelected={} barsReturned={} feed={}",security.ticker(),date,selected.size(),bars.size(),provider.feed());
+        log.info("Alpaca EOD historical bars response ticker={} observationDate={} contractsSelected={} barsReturned={} feedType={}",security.ticker(),date,selected.size(),bars.size(),provider.historicalBarsFeedType());
         int count=0, missingBars=0;
         for(JsonNode contract:selected) {
             String symbol=contract.path("symbol").asText(); JsonNode bar=bars.get(symbol);
@@ -135,9 +135,15 @@ public class AlpacaOptionsCollectionService {
           INSERT INTO option_daily_observations(option_contract_id,security_id,provider,observation_date,feed_type,source_record_id,bar_timestamp,
             open,high,low,close,daily_volume,trade_count,daily_vwap,latest_trade_price,latest_trade_timestamp,bid,ask,quote_timestamp,
             implied_volatility,delta,gamma,theta,vega,rho,open_interest,open_interest_date,underlying_close,underlying_price_date,data_availability,raw_payload)
-          VALUES (?,?,'ALPACA',?, ?,?, ?, ?,?,?,?,?,?,?, ?,?, ?,?,?, ?,?,?,?,?, ?,?, ?,?,CAST(? AS jsonb),CAST(? AS jsonb))
+          VALUES (
+            ?, ?, 'ALPACA', ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, CAST(? AS jsonb), CAST(? AS jsonb)
+          )
           ON CONFLICT(provider,source_record_id) DO NOTHING
-          """,contractId,security.id(),Date.valueOf(date),provider.feed(),sourceId,bar==null?null:timestampAny(bar.path("t").asText(null)),
+          """,contractId,security.id(),Date.valueOf(date),provider.historicalBarsFeedType(),sourceId,bar==null?null:timestampAny(bar.path("t").asText(null)),
                 decimal(bar,"o"),decimal(bar,"h"),decimal(bar,"l"),decimal(bar,"c"),number(bar,"v"),number(bar,"n"),decimal(bar,"vw"),
                 tradeTime==null?null:decimal(trade,"p"),tradeTime,quoteTime==null?null:decimal(quote,"bp"),quoteTime==null?null:decimal(quote,"ap"),quoteTime,
                 decimal(iv),decimal(greeks,"delta"),decimal(greeks,"gamma"),decimal(greeks,"theta"),decimal(greeks,"vega"),decimal(greeks,"rho"),

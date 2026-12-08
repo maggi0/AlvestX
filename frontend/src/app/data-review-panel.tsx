@@ -114,7 +114,7 @@ export default function DataReviewPanel() {
 
   return <section className="panel data-review-panel" id="data-review">
     <div className="panel-header data-review-heading">
-      <div><h2>Collected data</h2><p>Review saved provider observations with their reported dates and sources. Manual runs check Tiingo for the latest trading date, even on weekends.</p></div>
+      <div><h2>Collected data</h2><p>Review saved provider observations with their reported dates and sources. Manual runs check Tiingo and Alpaca; Alpaca still waits for the configured end-of-day availability buffer.</p></div>
       <div className="data-review-actions">
         <button className="secondary-button" onClick={() => void runCollection()} disabled={triggering}>
           {triggering ? "Queueing…" : "Run collection"}

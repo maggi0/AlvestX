@@ -27,25 +27,27 @@ import org.xml.sax.InputSource;
 
 @Service
 public class SecIngestionService {
-    private static final java.util.Set<String> XBRL_FORMS = java.util.Set.of("10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A");
+    private static final java.util.Set<String> XBRL_FORMS = java.util.Set.of("10-K", "10-K/A", "10-Q", "10-Q/A",
+            "8-K", "8-K/A", "20-F", "20-F/A", "40-F", "40-F/A", "6-K", "6-K/A");
     private final JdbcTemplate jdbc;
     private final SecEdgarAdapter sec;
     private final IngestionAuditService audit;
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final ProviderConflictService conflicts;
+    private final SecFinancialMetricService financialMetrics;
 
     public SecIngestionService(JdbcTemplate jdbc, SecEdgarAdapter sec, IngestionAuditService audit,
-            ObjectMapper objectMapper, Clock clock, ProviderConflictService conflicts) {
+            ObjectMapper objectMapper, Clock clock, ProviderConflictService conflicts, SecFinancialMetricService financialMetrics) {
         this.jdbc = jdbc; this.sec = sec; this.audit = audit; this.objectMapper = objectMapper;
-        this.clock = clock; this.conflicts = conflicts;
+        this.clock = clock; this.conflicts = conflicts; this.financialMetrics = financialMetrics;
     }
 
     public void pollWatchlist() {
         long run = audit.start("SEC_EDGAR", "sec-submissions-and-xbrl");
         List<WatchedCompany> companies = jdbc.query("""
                 SELECT DISTINCT c.id, c.sec_cik FROM watchlist_items w JOIN securities s ON s.id = w.security_id
-                JOIN companies c ON c.id = s.company_id WHERE w.active = TRUE ORDER BY c.sec_cik
+                JOIN companies c ON c.id = s.company_id WHERE w.active = TRUE AND s.is_active = TRUE ORDER BY c.sec_cik
                 """, (rs, row) -> new WatchedCompany(rs.getLong("id"), rs.getString("sec_cik").trim()));
         int checked = 0, inserted = 0;
         List<String> errors = new ArrayList<>();
@@ -86,6 +88,7 @@ public class SecIngestionService {
             inserted += ingestCompanyFacts(company);
             conflicts.detectCompanyConflicts(company.id());
         }
+        if (refreshFacts || !financialMetrics.hasNormalizedMetrics(company.id())) financialMetrics.refresh(company.id());
         return inserted;
     }
 
@@ -98,13 +101,21 @@ public class SecIngestionService {
 
     private int ingestCompanyFacts(WatchedCompany company) {
         JsonNode root = sec.companyFacts(company.cik());
+        return storeCompanyFacts(company.id(), company.cik(), root, true);
+    }
+
+    public int storeCompanyFacts(long companyId, String cik, JsonNode root) {
+        return storeCompanyFacts(companyId, cik, root, false);
+    }
+
+    private int storeCompanyFacts(long companyId, String cik, JsonNode root, boolean loadFilingIds) {
         JsonNode taxonomies = root.path("facts");
         LocalDate cutoff = LocalDate.now(clock).minusYears(8);
         int inserted = 0;
         Map<String, Long> filingIds = new HashMap<>();
-        jdbc.query("SELECT accession_number, id FROM sec_filings WHERE company_id = ?", rs -> {
-            while (rs.next()) filingIds.put(rs.getString(1), rs.getLong(2));
-        }, company.id());
+        if (loadFilingIds) jdbc.query("SELECT accession_number, id FROM sec_filings WHERE company_id = ?",
+                (rs, row) -> Map.entry(rs.getString(1), rs.getLong(2)), companyId)
+                .forEach(filing -> filingIds.put(filing.getKey(), filing.getValue()));
         List<Object[]> batch = new ArrayList<>(500);
         var taxonomyIterator = taxonomies.fields();
         while (taxonomyIterator.hasNext()) {
@@ -131,11 +142,11 @@ public class SecIngestionService {
                         String frame = fact.path("frame").asText("");
                         String value = fact.path("val").asText("");
                         String currency = currencyFromUnit(unit.getKey());
-                        String sourceId = String.join("|", company.cik(), taxonomy.getKey(), concept.getKey(), unit.getKey(),
+                        String sourceId = String.join("|", cik, taxonomy.getKey(), concept.getKey(), unit.getKey(),
                                 accn, start, end, fy, fp, frame, value);
                         Long filingId = filingIds.get(accn);
                         batch.add(new Object[]{
-                                company.id(), filingId, sourceId, taxonomy.getKey(), concept.getKey(), unit.getKey(),
+                                companyId, filingId, sourceId, taxonomy.getKey(), concept.getKey(), unit.getKey(),
                                 Date.valueOf(endDate), sqlDate(start), Date.valueOf(endDate), integerOrNull(fy), emptyToNull(fp),
                                 emptyToNull(form), Date.valueOf(filedDate), new BigDecimal(value), fact.toString(), currency
                         });
@@ -261,7 +272,10 @@ public class SecIngestionService {
         return "";
     }
 
-    private static boolean isFinancialForm(String form) { return form.equals("10-K") || form.equals("10-K/A") || form.equals("10-Q") || form.equals("10-Q/A"); }
+    private static boolean isFinancialForm(String form) {
+        return java.util.Set.of("10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A",
+                "20-F", "20-F/A", "40-F", "40-F/A", "6-K", "6-K/A").contains(form);
+    }
     private static boolean isSupportedFiling(String form) {
         return isFinancialForm(form) || form.equals("8-K") || form.equals("8-K/A") || form.equals("4") || form.equals("4/A") ||
                 form.equals("13F-HR") || form.equals("13F-HR/A") || form.equals("DEF 14A") || form.matches("DEF[A-Z0-9]*14A");
