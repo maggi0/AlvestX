@@ -8,6 +8,7 @@ import java.security.MessageDigest;
 import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -36,15 +37,17 @@ public class DailyCollectionService {
     private final int hourlyBudget;
     private final int dailyBudget;
     private final boolean collectOnClosedDays;
+    private final Duration availabilityBuffer;
 
     public DailyCollectionService(JdbcTemplate jdbc, TiingoAdapter tiingo, UsEquityTradingCalendar calendar,
             IngestionAuditService audit, ObjectMapper objectMapper, Clock clock,
             @Value("${providers.tiingo.hourly-request-budget:45}") int hourlyBudget,
             @Value("${providers.tiingo.daily-request-budget:900}") int dailyBudget,
-            @Value("${ingestion.schedule.collect-on-closed-days:${TIINGO_COLLECT_ON_CLOSED_DAYS:false}}") boolean collectOnClosedDays) {
+            @Value("${ingestion.schedule.collect-on-closed-days:${TIINGO_COLLECT_ON_CLOSED_DAYS:false}}") boolean collectOnClosedDays,
+            @Value("${ingestion.eod.availability-buffer:PT5H}") Duration availabilityBuffer) {
         this.jdbc = jdbc; this.tiingo = tiingo; this.calendar = calendar; this.audit = audit;
         this.objectMapper = objectMapper; this.clock = clock; this.hourlyBudget = hourlyBudget; this.dailyBudget = dailyBudget;
-        this.collectOnClosedDays = collectOnClosedDays;
+        this.collectOnClosedDays = collectOnClosedDays; this.availabilityBuffer = availabilityBuffer;
     }
 
     public void collectPrices() {
@@ -56,6 +59,7 @@ public class DailyCollectionService {
         LocalTime now = LocalDateTime.now(clock.withZone(NEW_YORK)).toLocalTime();
         boolean closedDay = !calendar.isTradingDay(today);
         boolean collectClosedDay = !force && collectOnClosedDays && closedDay;
+        LocalDate latestEligibleDate = EodCollectionSchedule.latestEligibleTradingDate(clock, calendar, availabilityBuffer);
         log.info("Starting Tiingo daily price collection (force={}, collectOnClosedDays={}, date={}, tradingDay={}, localTime={})",
                 force, collectOnClosedDays, today, !closedDay, now);
         if (!tiingo.isConfigured()) {
@@ -64,13 +68,14 @@ public class DailyCollectionService {
             log.warn("Skipping Tiingo price collection: TIINGO_API_TOKEN is not configured");
             return;
         }
-        LocalDate pendingDate = pendingCollectionDate(today.minusDays(7));
-        if (!force && !collectClosedDay && now.isBefore(LocalTime.of(20, 30)) && pendingDate == null) {
-            log.info("Skipping Tiingo price collection: before 8:30 PM America/New_York and no pending date (today={}, time={})", today, now);
+        LocalDate pendingDate = pendingCollectionDate(latestEligibleDate.minusDays(7));
+        if (!force && !collectClosedDay && latestEligibleDate.isBefore(today) && pendingDate == null) {
+            log.info("Skipping Tiingo price collection: latest EOD availability buffer has not elapsed and no pending date (today={}, eligibleDate={}, time={})",
+                    today, latestEligibleDate, now);
             return;
         }
         List<Security> active = activeSecurities();
-        LocalDate observationDate = pendingDate != null ? pendingDate : (force || collectClosedDay) ? latestTradingDate(today) : today;
+        LocalDate observationDate = pendingDate != null ? pendingDate : latestEligibleDate;
         if (!force && !collectClosedDay && pendingDate == null && closedDay) {
             log.info("Skipping Tiingo price collection: {} is not a US equity trading day", today);
             return;
@@ -80,7 +85,8 @@ public class DailyCollectionService {
             log.info("Skipping Tiingo price collection for {}: no active watchlist securities", observationDate);
             return;
         }
-        log.info("Tiingo collection target date={} pendingDate={} activeSecurities={}", observationDate, pendingDate, active.size());
+        log.info("Tiingo collection target date={} pendingDate={} latestEligibleDate={} activeSecurities={}",
+                observationDate, pendingDate, latestEligibleDate, active.size());
         if (pendingDate == null) for (Security security : active) jdbc.update("""
                 INSERT INTO provider_collection_state(provider, security_id, observation_date, status)
                 VALUES ('TIINGO', ?, ?, 'PENDING') ON CONFLICT(provider, security_id, observation_date) DO NOTHING
@@ -103,6 +109,7 @@ public class DailyCollectionService {
         log.info("Tiingo run {} processing {} securities for {}", run, pending.size(), observationDate);
         int checked = 0, inserted = 0;
         List<String> errors = new ArrayList<>();
+        List<String> pendingDates = new ArrayList<>();
         Long requestsLastHour = jdbc.queryForObject("SELECT count(*) FROM provider_api_usage WHERE provider = 'TIINGO' AND requested_at >= ?",
                 Long.class, Timestamp.from(Instant.now(clock).minusSeconds(3600)));
         Timestamp dayStart = Timestamp.from(observationDate.atStartOfDay(NEW_YORK).toInstant());
@@ -119,29 +126,29 @@ public class DailyCollectionService {
             try {
                 LocalDate latest = jdbc.query("SELECT max(observation_date) FROM daily_prices WHERE security_id = ? AND provider = 'TIINGO'",
                         rs -> rs.next() ? rs.getDate(1) == null ? null : rs.getDate(1).toLocalDate() : null, security.id());
-                LocalDate earliest = observationDate.minusDays(7);
-                LocalDate from = latest == null ? observationDate : latest.isBefore(earliest) ? earliest : latest;
+                LocalDate from = latest == null ? observationDate : latest;
                 log.info("Requesting Tiingo daily prices ticker={} from={} targetDate={} latestStoredDate={}", security.ticker(), from, observationDate, latest);
                 int securityInserted = 0;
                 List<DailyBar> bars = tiingo.dailyPrices(security.ticker(), from);
-                for (DailyBar bar : bars) securityInserted += store(security, bar);
+                for (DailyBar bar : bars) {
+                    if (!bar.date().isAfter(latestEligibleDate)) securityInserted += store(security, bar);
+                }
                 inserted += securityInserted;
                 log.info("Tiingo response ticker={} bars={} inserted={} firstDate={} lastDate={}", security.ticker(), bars.size(), securityInserted,
                         bars.isEmpty() ? null : bars.get(0).date(), bars.isEmpty() ? null : bars.get(bars.size() - 1).date());
-                jdbc.update("""
-                        INSERT INTO provider_collection_state(provider, security_id, observation_date, status)
-                        VALUES ('TIINGO', ?, ?, 'SUCCEEDED') ON CONFLICT(provider, security_id, observation_date)
-                        DO UPDATE SET status = 'SUCCEEDED', retrieved_at = now(), error_summary = NULL
-                        """, security.id(), Date.valueOf(observationDate));
+                if (containsObservationDate(bars, observationDate)) {
+                    updateCollectionState(security, observationDate, "SUCCEEDED", null);
+                } else {
+                    String message = "Tiingo has not published the expected daily bar for " + observationDate + "; retrying on the next poll";
+                    pendingDates.add(security.ticker() + ": " + message);
+                    updateCollectionState(security, observationDate, "PENDING", message);
+                    log.warn("Tiingo daily bar is not yet available ticker={} targetDate={}; leaving collection pending", security.ticker(), observationDate);
+                }
             } catch (Exception e) {
                 String message = safeMessage(e);
                 errors.add(security.ticker() + ": " + message);
                 log.warn("Tiingo price collection failed for ticker={} targetDate={}: {}", security.ticker(), observationDate, message, e);
-                jdbc.update("""
-                        INSERT INTO provider_collection_state(provider, security_id, observation_date, status, error_summary)
-                        VALUES ('TIINGO', ?, ?, 'FAILED', ?) ON CONFLICT(provider, security_id, observation_date)
-                        DO UPDATE SET status = 'FAILED', retrieved_at = now(), error_summary = EXCLUDED.error_summary
-                        """, security.id(), Date.valueOf(observationDate), message.substring(0, Math.min(message.length(), 1000)));
+                updateCollectionState(security, observationDate, "FAILED", message);
             }
             requestsLastHour = jdbc.queryForObject("SELECT count(*) FROM provider_api_usage WHERE provider = 'TIINGO' AND requested_at >= ?",
                     Long.class, Timestamp.from(Instant.now(clock).minusSeconds(3600)));
@@ -151,25 +158,50 @@ public class DailyCollectionService {
                     ON CONFLICT(job_name) DO UPDATE SET last_cursor = EXCLUDED.last_cursor, updated_at = now()
                     """, jobName, Long.toString(security.id()));
         }
-        String status = resultStatus(checked, errors);
-        audit.finish(run, status, checked, inserted, String.join("\n", errors));
-        log.info("Finished Tiingo run {} status={} checked={} inserted={} errors={}", run, status, checked, inserted, errors.size());
+        String status = pendingDates.isEmpty() ? resultStatus(checked, errors) : "PARTIAL";
+        List<String> details = new ArrayList<>(errors);
+        details.addAll(pendingDates);
+        audit.finish(run, status, checked, inserted, String.join("\n", details));
+        log.info("Finished Tiingo run {} status={} checked={} inserted={} errors={} pendingBars={}",
+                run, status, checked, inserted, errors.size(), pendingDates.size());
     }
 
     private LocalDate pendingCollectionDate(LocalDate oldestAllowed) {
-        return jdbc.query("""
-                SELECT min(state.observation_date) FROM provider_collection_state state
+        List<LocalDate> candidates = jdbc.query("""
+                SELECT DISTINCT state.observation_date FROM provider_collection_state state
                 JOIN watchlist_items w ON w.security_id = state.security_id AND w.active = TRUE
                 JOIN securities s ON s.id = state.security_id AND s.is_active = TRUE
-                WHERE state.provider = 'TIINGO' AND state.status IN ('PENDING', 'FAILED') AND state.observation_date >= ?
-                """, rs -> rs.next() && rs.getDate(1) != null ? rs.getDate(1).toLocalDate() : null, Date.valueOf(oldestAllowed));
+                WHERE state.provider = 'TIINGO' AND state.observation_date >= ?
+                  AND (state.status IN ('PENDING', 'FAILED') OR (state.status = 'SUCCEEDED' AND NOT EXISTS (
+                    SELECT 1 FROM daily_prices price WHERE price.security_id = state.security_id
+                      AND price.provider = state.provider AND price.observation_date = state.observation_date)))
+                ORDER BY state.observation_date
+                """, (rs, row) -> rs.getDate(1).toLocalDate(), Date.valueOf(oldestAllowed));
+        return candidates.stream().filter(calendar::isTradingDay).findFirst().orElse(null);
     }
 
     private boolean alreadySucceeded(long securityId, LocalDate date) {
         return Boolean.TRUE.equals(jdbc.query("""
-                SELECT status = 'SUCCEEDED' FROM provider_collection_state
-                WHERE provider = 'TIINGO' AND security_id = ? AND observation_date = ?
+                SELECT EXISTS (SELECT 1 FROM provider_collection_state state
+                  WHERE state.provider = 'TIINGO' AND state.security_id = ? AND state.observation_date = ?
+                    AND state.status = 'SUCCEEDED' AND EXISTS (SELECT 1 FROM daily_prices price
+                      WHERE price.security_id = state.security_id AND price.provider = state.provider
+                        AND price.observation_date = state.observation_date))
                 """, rs -> rs.next() ? rs.getBoolean(1) : false, securityId, Date.valueOf(date)));
+    }
+
+    private void updateCollectionState(Security security, LocalDate date, String status, String error) {
+        String detail = error == null ? null : error.substring(0, Math.min(error.length(), 1000));
+        jdbc.update("""
+                INSERT INTO provider_collection_state(provider, security_id, observation_date, status, error_summary)
+                VALUES ('TIINGO', ?, ?, ?, ?)
+                ON CONFLICT(provider, security_id, observation_date) DO UPDATE SET status = EXCLUDED.status,
+                    retrieved_at = now(), error_summary = EXCLUDED.error_summary
+                """, security.id(), Date.valueOf(date), status, detail);
+    }
+
+    static boolean containsObservationDate(List<DailyBar> bars, LocalDate date) {
+        return bars.stream().anyMatch(bar -> date.equals(bar.date()));
     }
 
     private int store(Security security, DailyBar bar) throws Exception {
@@ -195,11 +227,6 @@ public class DailyCollectionService {
 
     LocalDate todayUs() { return LocalDate.now(clock.withZone(NEW_YORK)); }
 
-    private LocalDate latestTradingDate(LocalDate date) {
-        LocalDate candidate = date;
-        while (!calendar.isTradingDay(candidate)) candidate = candidate.minusDays(1);
-        return candidate;
-    }
 
     private static String sha256(String value) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));

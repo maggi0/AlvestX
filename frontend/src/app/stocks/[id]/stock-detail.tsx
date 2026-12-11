@@ -1,8 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
+import CompanySearch from "../../company-search";
 import "../../screener/screener.css";
+import "./stock-detail.css";
 
 type WatchlistItem = {
   id: number; securityId: number; ticker: string; exchange: string; companyName: string; secCik: string; currency: string | null;
@@ -31,45 +33,64 @@ const financialStatements = [
   ["ratios", "Financial ratios and derived metrics"],
 ] as const;
 
+const dataTabs = [
+  { id: "financial-statements", label: "Financial statements", views: [] },
+  { id: "prices", label: "Daily prices", views: ["prices"] },
+  { id: "options", label: "Options", views: ["options-summary", "option-contracts", "options-concentration", "options"] },
+  { id: "fundamentals", label: "Fundamentals", views: ["fundamentals"] },
+  { id: "filings", label: "SEC filings", views: ["filings"] },
+  { id: "insiders", label: "Insiders", views: ["insiders"] },
+  { id: "statements", label: "Raw XBRL", views: ["statements"] },
+];
+
 export default function StockDetail({ id }: { id: string }) {
   const [security, setSecurity] = useState<WatchlistItem | null>(null);
   const [rows, setRows] = useState<Record<string, DataRow[]>>({});
   const [periodView, setPeriodView] = useState("quarterly");
+  const [activeTab, setActiveTab] = useState("financial-statements");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [watchlistMessage, setWatchlistMessage] = useState("");
   const [savingWatchlist, setSavingWatchlist] = useState(false);
+  const requestSequence = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++requestSequence.current;
     setLoading(true);
     setError("");
     try {
       const response = await fetch(`/api/securities/${id}`, { cache: "no-store" });
       const detail: WatchlistItem = await response.json();
+      if (requestId !== requestSequence.current) return;
       if (!response.ok) throw new Error("Unable to load security details.");
       setSecurity(detail);
       const match = detail;
-      const [results, financialData] = await Promise.all([Promise.all(sections.map(async (section) => {
-        const query = new URLSearchParams({ view: section.view, ticker: match.ticker, securityId: String(match.securityId), limit: "100" });
-        const dataResponse = await fetch(`/api/research/data?${query}`, { cache: "no-store" });
-        const data: DataRow[] = await dataResponse.json();
-        if (!dataResponse.ok) throw new Error(`Unable to load ${section.title.toLowerCase()}.`);
-        return [section.view, data] as const;
-      })), (async () => {
+      const activeSections = sections.filter((section) => dataTabs.find((tab) => tab.id === activeTab)?.views.includes(section.view));
+      const financialDataPromise = activeTab === "financial-statements" ? (async () => {
         const query = new URLSearchParams({ view: "financial-statements", ticker: match.ticker,
           securityId: String(match.securityId), period: periodView, limit: "1000" });
         const dataResponse = await fetch(`/api/research/data?${query}`, { cache: "no-store" });
         const data: DataRow[] = await dataResponse.json();
         if (!dataResponse.ok) throw new Error("Unable to load normalized SEC financial statements.");
         return data;
-      })()]);
-      setRows({ ...Object.fromEntries(results), "financial-statements": financialData });
+      })() : Promise.resolve(null);
+      const [results, financialData] = await Promise.all([Promise.all(activeSections.map(async (section) => {
+        const query = new URLSearchParams({ view: section.view, ticker: match.ticker, securityId: String(match.securityId), limit: "100" });
+        const dataResponse = await fetch(`/api/research/data?${query}`, { cache: "no-store" });
+        const data: DataRow[] = await dataResponse.json();
+        if (!dataResponse.ok) throw new Error(`Unable to load ${section.title.toLowerCase()}.`);
+        return [section.view, data] as const;
+      })), financialDataPromise]);
+      if (requestId !== requestSequence.current) return;
+      setRows((current) => ({ ...current, ...Object.fromEntries(results),
+        ...(financialData ? { "financial-statements": financialData } : {}) }));
     } catch (reason) {
+      if (requestId !== requestSequence.current) return;
       setError(reason instanceof Error ? reason.message : "Unable to load collected stock data.");
     } finally {
-      setLoading(false);
+      if (requestId === requestSequence.current) setLoading(false);
     }
-  }, [id, periodView]);
+  }, [activeTab, id, periodView]);
 
   async function toggleWatchlist() {
     if (!security) return;
@@ -98,10 +119,14 @@ export default function StockDetail({ id }: { id: string }) {
     }
   }
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { setRows({}); }, [id]);
+  useEffect(() => {
+    void load();
+    return () => { requestSequence.current++; };
+  }, [load]);
 
   return <main className="stock-detail-shell">
-    <header className="stock-detail-topbar"><a href="/" className="back-link"><ArrowLeft size={15}/> Back to watchlist</a><button className="icon-button" onClick={() => void load()} aria-label="Refresh stock details"><RefreshCw size={15}/></button></header>
+    <header className="stock-detail-topbar"><a href="/" className="back-link"><ArrowLeft size={15}/> Back to watchlist</a><div className="stock-detail-tools"><CompanySearch/><button className="icon-button" onClick={() => void load()} aria-label="Refresh stock details"><RefreshCw size={15}/></button></div></header>
     <div className="stock-detail-content">
       {error && <div className="watchlist-error" role="alert">{error}</div>}
       {security && <>
@@ -115,8 +140,9 @@ export default function StockDetail({ id }: { id: string }) {
           <article className="metric-card"><div className="metric-title">NORMALIZED FINANCIALS <span>SEC EDGAR</span></div><div className="metric-value">{rows["financial-statements"]?.length ?? "—"}</div><div className="metric-foot">Canonical SEC metrics and calculated observations</div></article>
           <article className="metric-card"><div className="metric-title">INSIDER TRANSACTIONS <span>FORM 4</span></div><div className="metric-value">{rows.insiders?.length ?? "—"}</div><div className="metric-foot">Collected transactions</div></article>
         </div>
-        <div className="stock-data-note">Provider observations retain their source and reported dates. Alpaca does not report the feed for historical bars, so it is shown as not reported rather than inferred as indicative or OPRA. The selected contract list is metadata only and is not the full options chain. Missing data means no observation is available; it is not treated as zero.</div>
-        <section className="panel stock-data-panel">
+        <nav className="stock-section-tabs" aria-label="Company data sections">{dataTabs.map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? "active" : ""} onClick={() => setActiveTab(tab.id)}>{tab.label}</button>)}</nav>
+        <div className="stock-data-note">Provider observations retain source and reported dates. Options cover only selected contracts; the selected list is not the full chain. Missing data is unknown, not zero.</div>
+        {activeTab === "financial-statements" && <section className="panel stock-data-panel">
           <div className="panel-header"><div><h2>SEC financial research</h2><p>Canonical metrics are mapped from SEC CompanyFacts. Calculated values show their formula; reported facts remain available in the advanced XBRL explorer below. Only reported or calculated metrics with valid source inputs are listed; unreported or unmapped metrics are unavailable, not zero.</p></div>
             <label className="ticker-filter"><span>PERIOD</span><select value={periodView} onChange={(event) => setPeriodView(event.target.value)}>
               <option value="quarterly">Quarterly · latest 8</option><option value="annual">Annual · latest 3</option><option value="ttm">Trailing 12 months</option>
@@ -143,9 +169,10 @@ export default function StockDetail({ id }: { id: string }) {
               </tbody></table></div>
             </div>;
           })}
-        </section>
-        {sections.map((section) => <section className="panel stock-data-panel" key={section.view}>
-          <div className="panel-header"><div><h2>{section.title}</h2><p>{rows[section.view]?.length === 100 ? "Showing up to 100 most recent records." : section.view === "options-summary" ? "Calculated totals cover selected contracts only. Estimated premium uses daily volume × VWAP × contract multiplier." : section.view === "option-contracts" ? "Selected contract metadata can be present even when no historical daily bars are available." : "Values are shown as collected from the provider."}</p></div></div>
+        </section>}
+        {sections.filter((section) => dataTabs.find((tab) => tab.id === activeTab)?.views.includes(section.view)).map((section) => <details className="panel stock-data-panel stock-data-details" key={section.view} open={section.view === "options-summary"}>
+          <summary><strong>{section.title}</strong><span>{(rows[section.view] ?? []).length.toLocaleString()} records</span></summary>
+          <p className="stock-section-note">{rows[section.view]?.length === 100 ? "Showing up to 100 most recent records." : section.view === "options-summary" ? "Calculated totals cover selected contracts only. Estimated premium uses daily volume × VWAP × contract multiplier." : section.view === "option-contracts" ? "Selected contract metadata can be present even when no historical daily bars are available." : "Values are shown as collected from the provider."}</p>
           <div className="table-wrap"><table className="stock-data-table"><thead><tr>{section.columns.map(([, label]) => <th key={label}>{label}</th>)}</tr></thead><tbody>
             {(rows[section.view] ?? []).map((row, index) => <tr key={`${String(row.accession ?? row.date ?? row.sourceRecordId ?? index)}-${index}`}>
               {section.columns.map(([key]) => <td key={key}>{key === "filingUrl" && row[key] ? <a href={String(row[key])} target="_blank" rel="noreferrer">Open filing</a> : display(row[key])}</td>)}
@@ -153,7 +180,7 @@ export default function StockDetail({ id }: { id: string }) {
             {!loading && (rows[section.view] ?? []).length === 0 && <tr><td className="review-empty" colSpan={section.columns.length}>{section.empty}</td></tr>}
             {loading && (rows[section.view] ?? []).length === 0 && <tr><td className="review-empty" colSpan={section.columns.length}>Loading stored observations…</td></tr>}
           </tbody></table></div>
-        </section>)}
+        </details>)}
       </>}
       {!loading && !security && !error && <div className="panel review-empty">This security was not found in your watchlist.</div>}
     </div>

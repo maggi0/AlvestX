@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { Download, Plus, Play, Trash2 } from "lucide-react";
 
 type Metric = { id: string; label: string; category: string; unit: string; description: string; operators: string[]; companiesWithData: number };
-type Coverage = { activeCompanies: number; activeSecurities: number; companiesWithFinancialData: number; lastSuccessfulUpdate: string | null; ingestionStatus: string | null; lastAttempt: string | null };
+type Coverage = { activeCompanies: number; activeSecurities: number; companiesWithFinancialData: number; lastSuccessfulUpdate: string | null; ingestionStatus: string | null; lastAttempt: string | null; entriesProcessed?: number; companiesProcessed?: number; factsInserted?: number };
 type Condition = { metric: string; operator: string; value?: number; valueTo?: number; values?: number[]; valueText?: string; valuesText?: string[] };
 type FilterGroup = { operator: "AND" | "OR"; conditions: FilterNode[] };
 type FilterNode = Condition | FilterGroup;
@@ -13,7 +13,7 @@ type Sort = { metric: string; direction: "ASC" | "DESC" };
 type ScreenRow = { companyId: number; cik: string; companyName: string; securityId: number; ticker: string; exchange: string; metricsUpdatedAt: string | null; metrics: string };
 type MetricValue = { value: number | string | null; valueExact: string | null; unit: string; currency: string | null; periodEnd: string; periodType: string; filingDate: string | null; sourceUrl: string | null; formula: string | null; provider: string };
 
-const defaultColumns = ["income.revenue", "ratios.revenue_yoy_growth", "ratios.gross_margin", "cashflow.free_cash_flow", "ratios.net_debt_to_ebitda"];
+const defaultColumns = ["income.revenue", "ratios.revenue_yoy_growth", "ratios.gross_margin", "cashflow.free_cash_flow", "options.call_open_interest", "options.put_open_interest", "options.put_call_open_interest_ratio"];
 
 export default function ScreenerPanel() {
   const [metrics, setMetrics] = useState<Metric[]>([]);
@@ -57,13 +57,26 @@ export default function ScreenerPanel() {
   }, [filters, search, size, sort]);
 
   useEffect(() => {
-    void Promise.all([
-      fetch("/api/screener/metrics", { cache: "no-store" }).then((response) => response.json()),
-      fetch("/api/screener/summary", { cache: "no-store" }).then((response) => response.json()),
-    ]).then(([registry, summary]) => {
-      setMetrics(registry);
-      setCoverage(summary);
-    }).catch(() => setError("Unable to load screener metadata."));
+    let active = true;
+    const refreshMetadata = async () => {
+      try {
+        const [metricsResponse, summaryResponse] = await Promise.all([
+          fetch("/api/screener/metrics", { cache: "no-store" }),
+          fetch("/api/screener/summary", { cache: "no-store" }),
+        ]);
+        if (!metricsResponse.ok || !summaryResponse.ok) throw new Error("Unable to load screener metadata.");
+        const [registry, summary] = await Promise.all([metricsResponse.json(), summaryResponse.json()]);
+        if (active) {
+          setMetrics(registry);
+          setCoverage(summary);
+        }
+      } catch {
+        if (active) setError("Unable to load screener metadata.");
+      }
+    };
+    void refreshMetadata();
+    const timer = window.setInterval(() => void refreshMetadata(), 15000);
+    return () => { active = false; window.clearInterval(timer); };
   }, []);
 
   useEffect(() => {
@@ -119,6 +132,14 @@ export default function ScreenerPanel() {
     updateNode(parentPath, (node) => isGroup(node) ? { ...node, conditions: node.conditions.filter((_, index) => index !== childIndex) } : node);
   }
 
+  function addQuickFilter(metricId: string) {
+    const metric = metrics.find((item) => item.id === metricId);
+    if (!metric) return;
+    setFilters((current) => ({ ...current, conditions: [...current.conditions, {
+      metric: metricId, operator: metric.operators.includes("GT") ? "GT" : metric.operators[0],
+    }] }));
+  }
+
   function renderGroup(group: FilterGroup, path: number[], root = false): ReactNode {
     return <div className={`screener-filter-group ${root ? "root-filter-group" : "nested-filter-group"}`} key={path.join("-") || "root"}>
       <div className="screener-group-heading"><label><span>Combine with</span><select value={group.operator} onChange={(event) => updateNode(path, (node) => isGroup(node) ? { ...node, operator: event.target.value as "AND" | "OR" } : node)}><option>AND</option><option>OR</option></select></label>
@@ -142,18 +163,20 @@ export default function ScreenerPanel() {
       <SummaryCard label="WITH FINANCIAL DATA" value={coverage?.companiesWithFinancialData} foot="Companies with normalized SEC metrics"/>
       <SummaryCard label="LAST SUCCESSFUL UPDATE" value={coverage?.lastSuccessfulUpdate ? new Date(coverage.lastSuccessfulUpdate).toLocaleString() : "—"} foot={`Latest job: ${coverage?.ingestionStatus ?? "not run"}`}/>
     </div>
+    {coverage?.ingestionStatus === "RUNNING" && <div className="run-trigger-message" role="status">{coverage.companiesProcessed == null || coverage.factsInserted == null ? "The SEC market-wide import is running; progress details are unavailable from this API version." : `The SEC market-wide import is running: ${coverage.companiesProcessed.toLocaleString()} companies processed and ${coverage.factsInserted.toLocaleString()} raw facts stored.`} Normalized metric coverage updates as processing continues.</div>}
     <section className="panel screener-panel">
       <div className="panel-header"><div><h2>Screen criteria</h2><p>Build nested AND/OR groups using the currently available, source-backed metrics.</p></div><button className="primary-button" onClick={() => void runScreen(0)} disabled={loading}><Play size={14}/>{loading ? "Screening…" : "Run screen"}</button></div>
       <div className="screener-search-row"><label className="screener-search"><span>SEARCH TICKER OR COMPANY</span><input value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void runScreen(0); }} placeholder="Ticker or company name"/></label>
         <label><span>RESULTS PER PAGE</span><select value={size} onChange={(event) => { const next = Number(event.target.value); setSize(next); }}><option value={25}>25</option><option value={50}>50</option><option value={100}>100</option></select></label>
       </div>
+      <div className="screener-quick-filters"><span>QUICK ADD</span>{[["income.revenue", "Revenue"], ["ratios.revenue_yoy_growth", "Revenue growth"], ["ratios.gross_margin", "Gross margin"], ["cashflow.free_cash_flow", "Free cash flow"], ["options.call_open_interest_change_percent", "Call OI change"]].map(([metricId, label]) => <button key={metricId} type="button" onClick={() => addQuickFilter(metricId)} disabled={!metrics.some((metric) => metric.id === metricId)}><Plus size={12}/>{label}</button>)}</div>
       <div className="screener-filter-builder">{renderGroup(filters, [], true)}</div>
       <div className="screener-actions"><button className="secondary-button" onClick={() => setFilters({ operator: "AND", conditions: [] })}>Reset filters</button><span>Percent filters use percentage points, e.g. `20` means 20%.</span></div>
     </section>
     <section className="panel screener-results-panel">
       <div className="panel-header"><div><h2>Results <span className="screener-result-count">{total.toLocaleString()}</span></h2><p>SEC filing dates and period metadata remain available on each company detail page. Market prices and valuation metrics are unavailable until a market-data source covers this universe.</p></div><button className="secondary-button" onClick={() => void exportCsv()} disabled={exporting || total === 0}><Download size={14}/>{exporting ? "Preparing…" : "Export CSV"}</button></div>
       {error && <div className="watchlist-error" role="alert">{error}</div>}{message && <div className="run-trigger-message" role="status">{message}</div>}
-      <div className="screener-column-picker"><span>VISIBLE FINANCIAL COLUMNS</span>{metrics.filter((metric) => metric.unit !== "text").map((metric) => <label key={metric.id}><input type="checkbox" checked={visibleColumns.includes(metric.id)} onChange={() => setVisibleColumns((current) => current.includes(metric.id) ? current.filter((id) => id !== metric.id) : [...current, metric.id])}/>{metric.label}</label>)}</div>
+      <details className="screener-column-picker"><summary>Choose columns · {selectedMetrics.length} selected</summary><div className="screener-column-options">{metrics.filter((metric) => metric.unit !== "text").map((metric) => <label key={metric.id} title={`${metric.companiesWithData.toLocaleString()} companies currently have this metric`}><input type="checkbox" checked={visibleColumns.includes(metric.id)} onChange={() => setVisibleColumns((current) => current.includes(metric.id) ? current.filter((id) => id !== metric.id) : [...current, metric.id])}/>{metric.label} · {metric.companiesWithData.toLocaleString()}</label>)}</div></details>
       <div className="table-wrap"><table className="stock-data-table screener-results-table"><thead><tr><th><button onClick={() => { const next = { metric: "company.ticker", direction: sort.metric === "company.ticker" && sort.direction === "ASC" ? "DESC" : "ASC" } as Sort; setSort(next); void runScreen(0, next); }}>Ticker</button></th><th>Company</th><th>Exchange</th>
         {selectedMetrics.map((metric) => <th key={metric.id}><button onClick={() => { const next = { metric: metric.id, direction: sort.metric === metric.id && sort.direction === "ASC" ? "DESC" : "ASC" } as Sort; setSort(next); void runScreen(0, next); }}>{metric.label}{sort.metric === metric.id ? (sort.direction === "ASC" ? " ↑" : " ↓") : ""}</button></th>)}<th>Market data</th><th>Watchlist</th>
       </tr></thead><tbody>
@@ -181,7 +204,7 @@ function renderCondition(condition: Condition, path: number[], metrics: Metric[]
     update({ metric: id, operator: next?.operators.includes("GT") ? "GT" : next?.operators[0] ?? "EQ", value: undefined, valueTo: undefined, values: undefined, valueText: undefined, valuesText: undefined });
   };
   return <div className="screener-condition" key={path.join("-")}>
-    <select aria-label="Metric" value={condition.metric} onChange={(event) => updateMetric(event.target.value)}>{Object.entries(groups).map(([category, items]) => <optgroup key={category} label={category}>{items.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</optgroup>)}</select>
+    <select aria-label="Metric" value={condition.metric} onChange={(event) => updateMetric(event.target.value)}>{Object.entries(groups).map(([category, items]) => <optgroup key={category} label={category}>{items.map((item) => <option key={item.id} value={item.id}>{item.label} · {item.companiesWithData.toLocaleString()}</option>)}</optgroup>)}</select>
     <select aria-label="Operator" value={condition.operator} onChange={(event) => update({ operator: event.target.value })}>{metric?.operators.map((operator) => <option key={operator}>{operator}</option>)}</select>
     {condition.operator === "IS_NULL" ? <span className="screener-no-value">Find companies with unavailable values</span> : isText
       ? condition.operator === "IN" ? <input aria-label="Values" placeholder="Comma-separated values" value={(condition.valuesText ?? []).join(", ")} onChange={(event) => update({ valuesText: event.target.value.split(",").map((value) => value.trim()).filter(Boolean) })}/>
@@ -194,7 +217,7 @@ function renderCondition(condition: Condition, path: number[], metrics: Metric[]
 }
 
 function newCondition(metrics: Metric[]): Condition {
-  const metric = metrics.find((item) => item.unit !== "text") ?? metrics[0];
+  const metric = metrics.find((item) => item.id === "income.revenue") ?? metrics.find((item) => item.unit !== "text") ?? metrics[0];
   return { metric: metric?.id ?? "company.exchange", operator: metric?.operators.includes("GT") ? "GT" : metric?.operators[0] ?? "EQ" };
 }
 

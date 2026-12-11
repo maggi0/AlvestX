@@ -61,7 +61,7 @@ public class IngestionScheduler {
     @EventListener(ApplicationReadyEvent.class)
     public void collectOnStartup() {
         log.info("Running initial ingestion for SEC, Tiingo, and FMP after application startup");
-        collectAll(false);
+        collectAll(true);
     }
 
     public boolean requestImmediateCollection() {

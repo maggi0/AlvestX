@@ -13,6 +13,19 @@ import org.springframework.scheduling.TaskScheduler;
 
 class IngestionSchedulerTest {
     @Test
+    void startupCollectionForcesPricesForTheLatestEligibleSession() {
+        SecIngestionService sec = mock(SecIngestionService.class);
+        DailyCollectionService prices = mock(DailyCollectionService.class);
+        FmpCollectionService fmp = mock(FmpCollectionService.class);
+        AlpacaOptionsCollectionService options = mock(AlpacaOptionsCollectionService.class);
+        IngestionScheduler scheduler = new IngestionScheduler(sec, prices, fmp, options,
+                mock(TaskScheduler.class), false);
+
+        scheduler.collectOnStartup();
+
+        verify(prices).collectPrices(true);
+    }
+    @Test
     void manualCollectionIncludesAlpaca() {
         SecIngestionService sec = mock(SecIngestionService.class);
         DailyCollectionService prices = mock(DailyCollectionService.class);

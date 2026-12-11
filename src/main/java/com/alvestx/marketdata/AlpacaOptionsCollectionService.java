@@ -113,6 +113,17 @@ public class AlpacaOptionsCollectionService {
             open_interest=EXCLUDED.open_interest,open_interest_date=EXCLUDED.open_interest_date,metadata_retrieved_at=now(),raw_payload=EXCLUDED.raw_payload
             """,security.id(),c.path("symbol").asText(),security.ticker(),c.path("type").asText(),decimal(c,"strike_price"),Date.valueOf(c.path("expiration_date").asText()),
                 text(c,"status"),text(c,"style"),decimal(c,"multiplier"),number(c,"open_interest"),sqlDate(c,"open_interest_date"),raw);
+        Long openInterest = number(c, "open_interest");
+        Date openInterestDate = sqlDate(c, "open_interest_date");
+        if (openInterest != null && openInterestDate != null) {
+            jdbc.update("""
+                INSERT INTO option_open_interest_observations(option_contract_id,security_id,provider,observation_date,open_interest,raw_payload)
+                SELECT id,security_id,provider,?,?,raw_payload FROM option_contracts
+                WHERE provider='ALPACA' AND contract_symbol=?
+                ON CONFLICT(provider,option_contract_id,observation_date) DO UPDATE SET
+                    open_interest=EXCLUDED.open_interest,retrieved_at=now(),raw_payload=EXCLUDED.raw_payload
+                """, openInterestDate, openInterest, c.path("symbol").asText());
+        }
     }
 
     private int saveObservation(Security security,JsonNode c,LocalDate date,Underlying underlying,JsonNode bar,JsonNode snapshot) throws Exception {

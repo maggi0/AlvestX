@@ -13,6 +13,11 @@ import org.springframework.stereotype.Component;
 public class ScreenerFilterCompiler {
     private static final Map<String, String> COMPARISONS = Map.of(
             "GT", ">", "GTE", ">=", "LT", "<", "LTE", "<=", "EQ", "=", "NEQ", "<>");
+    private static final Map<String, String> OPTION_METRICS = Map.of(
+            "options.call_open_interest", "option_metrics.call_open_interest",
+            "options.put_open_interest", "option_metrics.put_open_interest",
+            "options.put_call_open_interest_ratio", "option_metrics.put_call_open_interest_ratio",
+            "options.call_open_interest_change_percent", "100 * option_metrics.call_open_interest_change_percent");
     private static final Set<String> TEXT_METRICS = Set.of("company.ticker", "company.name", "company.exchange");
     private final ScreenerMetricRegistry registry;
 
@@ -70,6 +75,8 @@ public class ScreenerFilterCompiler {
     }
 
     private String compileNumeric(FilterNode node, String operator, List<Object> parameters) {
+        String optionExpression = OPTION_METRICS.get(node.metric());
+        if (optionExpression != null) return compileOptionNumeric(node, operator, parameters, optionExpression);
         if (operator.equals("IS_NULL")) {
             parameters.add(node.metric());
             return "NOT EXISTS (SELECT 1 FROM company_metric_latest cm WHERE cm.company_id = c.id AND cm.canonical_metric = ? AND cm.quality_status <> 'CONFLICTING_MAPPING')";
@@ -96,6 +103,29 @@ public class ScreenerFilterCompiler {
             parameters.add(node.value());
         }
         return sql.append(')').toString();
+    }
+
+    private static String compileOptionNumeric(FilterNode node, String operator, List<Object> parameters,
+            String expression) {
+        if (operator.equals("IS_NULL")) return expression + " IS NULL";
+        if (operator.equals("IN")) {
+            List<java.math.BigDecimal> values = node.values();
+            if (values == null || values.isEmpty() || values.size() > 100) throw new IllegalArgumentException("IN requires 1 to 100 numeric values");
+            parameters.addAll(values);
+            return expression + " IN (" + placeholders(values.size()) + ")";
+        }
+        if (operator.equals("BETWEEN")) {
+            if (node.value() == null || node.valueTo() == null || node.value().compareTo(node.valueTo()) > 0) {
+                throw new IllegalArgumentException("BETWEEN requires value and valueTo in ascending order");
+            }
+            parameters.add(node.value());
+            parameters.add(node.valueTo());
+            return expression + " BETWEEN ? AND ?";
+        }
+        String comparison = COMPARISONS.get(operator);
+        if (comparison == null || node.value() == null) throw new IllegalArgumentException("Numeric comparison requires a supported operator and value");
+        parameters.add(node.value());
+        return expression + " " + comparison + " ?";
     }
 
     private static String normalize(String value) { return value == null ? "" : value.trim().toUpperCase(java.util.Locale.ROOT); }

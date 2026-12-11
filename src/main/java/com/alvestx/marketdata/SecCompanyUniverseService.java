@@ -46,8 +46,8 @@ public class SecCompanyUniverseService {
             String cik = padCik(record.cik());
             String ticker = record.ticker().trim().toUpperCase(java.util.Locale.ROOT);
             String exchange = record.exchange() == null || record.exchange().isBlank() ? "UNKNOWN" : record.exchange().trim();
-            SecCompanyRecord normalized = new SecCompanyRecord(cik,
-                    record.name() == null || record.name().isBlank() ? ticker : record.name().trim(), ticker, exchange);
+            SecCompanyRecord normalized = new SecCompanyRecord(ticker, exchange, cik,
+                    record.name() == null || record.name().isBlank() ? ticker : record.name().trim());
             companies.putIfAbsent(cik, normalized);
             securities.putIfAbsent(cik + "|" + ticker + "|" + exchange, normalized);
         }

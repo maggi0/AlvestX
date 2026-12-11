@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 import com.alvestx.fundamentals.ProviderConflictService;
 import com.alvestx.marketdata.provider.SecEdgarAdapter;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
@@ -24,6 +25,32 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 class SecCompanyFactsPersistenceTest {
+    @Test
+    void preservesLongXbrlConceptNamesWithoutTruncation() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        List<Object[]> capturedFacts = new ArrayList<>();
+        when(jdbc.batchUpdate(anyString(), any(List.class))).thenAnswer(invocation -> {
+            List<?> rows = invocation.getArgument(1);
+            rows.forEach(row -> capturedFacts.add(((Object[]) row).clone()));
+            int[] counts = new int[rows.size()];
+            Arrays.fill(counts, 1);
+            return counts;
+        });
+        ObjectMapper mapper = new ObjectMapper();
+        SecIngestionService ingestion = new SecIngestionService(jdbc, mock(SecEdgarAdapter.class),
+                mock(IngestionAuditService.class), mapper,
+                Clock.fixed(Instant.parse("2026-12-07T14:25:00Z"), ZoneOffset.UTC),
+                mock(ProviderConflictService.class), mock(SecFinancialMetricService.class));
+        String conceptName = "CustomDisclosure" + "X".repeat(220);
+        ObjectNode root = mapper.createObjectNode();
+        ObjectNode concept = root.putObject("facts").putObject("custom").putObject(conceptName);
+        concept.putObject("units").putArray("USD").addObject()
+                .put("accn", "0000313838-26-000001").put("form", "10-Q").put("filed", "2026-11-02")
+                .put("start", "2026-07-01").put("end", "2026-09-30").put("fy", 2026).put("fp", "Q3").put("val", 1);
+
+        assertThat(ingestion.storeCompanyFacts(1, "0000313838", root)).isEqualTo(1);
+        assertThat(capturedFacts.getFirst()[4]).isEqualTo(conceptName);
+    }
     @Test
     void storesSourceFactsIdempotentlyForACompanyPayload() throws Exception {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);

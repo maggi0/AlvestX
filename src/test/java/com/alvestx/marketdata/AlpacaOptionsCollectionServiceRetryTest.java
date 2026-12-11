@@ -76,7 +76,7 @@ class AlpacaOptionsCollectionServiceRetryTest {
         ObjectMapper mapper=new ObjectMapper();
         var contract=mapper.readTree("""
                 {"symbol":"AAPL261214C00250000","type":"call","strike_price":"250","expiration_date":"2026-12-14",
-                 "status":"active","style":"american","multiplier":"100","open_interest":100}
+                 "status":"active","style":"american","multiplier":"100","open_interest":100,"open_interest_date":"2026-12-06"}
                 """);
         var bar=mapper.readTree("""
                 {"t":"2026-12-07T05:00:00Z","o":2,"h":3,"l":1,"c":2.5,"v":10,"n":2,"vw":2.25}
@@ -116,6 +116,7 @@ class AlpacaOptionsCollectionServiceRetryTest {
             return extractor.extractData(resultSet);
         }).when(jdbc).query(anyString(),any(ResultSetExtractor.class),any(Object[].class));
         boolean[] observationInsertValidated={false};
+        boolean[] openInterestArchiveValidated={false};
         doAnswer(invocation->{
             String sql=invocation.getArgument(0);
             if(sql.contains("INSERT INTO option_daily_observations")) {
@@ -126,6 +127,14 @@ class AlpacaOptionsCollectionServiceRetryTest {
                 assertThat(sql.chars().filter(character->character=='?').count()).isEqualTo(arguments.length);
                 assertThat(arguments).hasSize(30);
             }
+            if(sql.contains("INSERT INTO option_open_interest_observations")) {
+                openInterestArchiveValidated[0]=true;
+                Object[] invocationArguments=invocation.getArguments();
+                Object[] arguments=invocationArguments.length==2&&invocationArguments[1] instanceof Object[] values
+                        ?values:java.util.Arrays.copyOfRange(invocationArguments,1,invocationArguments.length);
+                assertThat(sql.chars().filter(character->character=='?').count()).isEqualTo(arguments.length);
+                assertThat(arguments).containsExactly(Date.valueOf(LocalDate.of(2026,12,6)), 100L, symbol);
+            }
             return 1;
         }).when(jdbc).update(anyString(),any(Object[].class));
 
@@ -134,6 +143,7 @@ class AlpacaOptionsCollectionServiceRetryTest {
         service.collect();
 
         assertThat(observationInsertValidated[0]).isTrue();
+        assertThat(openInterestArchiveValidated[0]).isTrue();
         verify(audit).finish(106L,"SUCCEEDED",1,1,"");
     }
 }

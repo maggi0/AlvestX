@@ -117,6 +117,12 @@ public class ProviderHttp {
                     audit(provider, endpointLabel, result.status(), false, result.responseBytes(),
                             "stream processing failed (" + result.processingFailure().getClass().getSimpleName() + ")",
                             durationMs, requestId, null);
+                    if (hasIOExceptionCause(result.processingFailure()) && attempt < maxAttempts) {
+                        log.warn("{} stream processing interrupted endpoint={} responseBytes={} attempt={}/{}; retrying",
+                                provider, endpointLabel, result.responseBytes(), attempt, maxAttempts);
+                        pause(jitteredBackoff(attempt));
+                        continue;
+                    }
                     throw new IllegalStateException(provider + " stream processing failed for " + endpointLabel,
                             result.processingFailure());
                 }
@@ -266,6 +272,13 @@ public class ProviderHttp {
             String value=headers.getFirst(name);if(value!=null&&!value.isBlank())return value;
         }
         return null;
+    }
+
+    private static boolean hasIOExceptionCause(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof IOException) return true;
+        }
+        return false;
     }
 
     private static Duration jitteredBackoff(int attempt) {

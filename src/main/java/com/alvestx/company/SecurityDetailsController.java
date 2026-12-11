@@ -5,6 +5,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -37,8 +38,30 @@ public class SecurityDetailsController {
         return matches.getFirst();
     }
 
+    @GetMapping("/api/securities/search")
+    public List<SecuritySearchResult> search(@RequestParam String q, @RequestParam(defaultValue = "10") int limit) {
+        String query = q == null ? "" : q.trim();
+        if (query.isBlank()) return List.of();
+        if (query.length() > 100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Search text must be 100 characters or fewer");
+        String contains = "%" + query + "%";
+        int boundedLimit = Math.max(1, Math.min(limit, 20));
+        return jdbc.query("""
+                SELECT s.id AS security_id, s.ticker, s.exchange, c.legal_name, trim(c.sec_cik) AS sec_cik
+                FROM securities s JOIN companies c ON c.id = s.company_id
+                WHERE s.is_active AND c.universe_source = 'SEC_EDGAR' AND c.universe_status <> 'INACTIVE'
+                  AND (s.ticker ILIKE ? OR c.legal_name ILIKE ?)
+                ORDER BY CASE WHEN s.ticker = ? THEN 0 WHEN s.ticker ILIKE ? THEN 1 ELSE 2 END,
+                         s.ticker, s.exchange
+                LIMIT ?
+                """, (rs, row) -> new SecuritySearchResult(rs.getLong("security_id"), rs.getString("ticker"),
+                rs.getString("exchange"), rs.getString("legal_name"), rs.getString("sec_cik")),
+                contains, contains, query, query + "%", boundedLimit);
+    }
+
     public record SecurityDetails(long id, long securityId, String ticker, String exchange, String companyName,
             String secCik, String currency, boolean inSecUniverse, Long watchlistItemId, boolean active,
             java.time.LocalDate latestPriceDate, java.math.BigDecimal latestClose, String priceProvider,
             String priceQuality) { }
+
+    public record SecuritySearchResult(long securityId, String ticker, String exchange, String companyName, String secCik) { }
 }

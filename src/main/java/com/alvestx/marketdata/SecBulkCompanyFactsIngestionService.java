@@ -6,8 +6,13 @@ import com.alvestx.marketdata.provider.SecEdgarAdapter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -25,6 +30,9 @@ import java.util.zip.ZipInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -46,11 +54,13 @@ public class SecBulkCompanyFactsIngestionService {
     private final Clock clock;
     private final AtomicBoolean running = new AtomicBoolean();
     private final int checkpointInterval;
+    private final Duration lockRetryDelay;
 
     public SecBulkCompanyFactsIngestionService(JdbcTemplate jdbc, SecEdgarAdapter sec,
             SecCompanyUniverseService universe, SecIngestionService rawFacts, SecFinancialMetricService metrics,
             IngestionAuditService audit, ObjectMapper objectMapper, TaskScheduler taskScheduler, Clock clock,
-            @Value("${providers.sec.bulk.checkpoint-interval:25}") int checkpointInterval) {
+            @Value("${providers.sec.bulk.checkpoint-interval:25}") int checkpointInterval,
+            @Value("${providers.sec.bulk.lock-retry-delay:PT5M}") Duration lockRetryDelay) {
         this.jdbc = jdbc;
         this.sec = sec;
         this.universe = universe;
@@ -61,11 +71,28 @@ public class SecBulkCompanyFactsIngestionService {
         this.taskScheduler = taskScheduler;
         this.clock = clock;
         this.checkpointInterval = Math.max(1, checkpointInterval);
+        this.lockRetryDelay = lockRetryDelay.isNegative() || lockRetryDelay.isZero()
+                ? Duration.ofMinutes(5) : lockRetryDelay;
     }
 
     @Scheduled(cron = "${ingestion.schedule.sec-bulk-cron:0 30 4 * * *}", zone = "America/New_York")
     public void scheduledRun() {
         if (!requestImmediateRun()) log.info("SEC bulk CompanyFacts run skipped: a run is already queued or running");
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void runInitialImportWhenNeeded() {
+        try {
+            Boolean completed = jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM sec_bulk_ingestion_jobs WHERE status IN ('SUCCEEDED', 'NOT_MODIFIED'))
+                    """, Boolean.class);
+            if (!Boolean.TRUE.equals(completed) && requestImmediateRun()) {
+                log.info("Queued initial SEC ticker universe refresh and CompanyFacts archive import");
+            }
+        } catch (DataAccessException e) {
+            log.warn("Skipping initial SEC CompanyFacts import check because its database schema is unavailable: {}",
+                    e.getMostSpecificCause().getMessage());
+        }
     }
 
     public boolean requestImmediateRun() {
@@ -87,9 +114,11 @@ public class SecBulkCompanyFactsIngestionService {
         UUID lockToken = UUID.randomUUID();
         Long auditRun = null;
         RunJob job = null;
+        Path archiveFile = null;
         try {
             if (!acquireLock(lockToken)) {
                 log.info("SEC bulk CompanyFacts run skipped: another application worker holds the ingestion lease");
+                scheduleLeaseRetry();
                 return;
             }
             auditRun = audit.start("SEC_EDGAR", "sec-market-wide-companyfacts-bulk");
@@ -100,8 +129,9 @@ public class SecBulkCompanyFactsIngestionService {
             job = prepareJob(sec.companyFactsArchiveUrl());
             Map<String, String> requestHeaders = conditionalHeaders(job);
             RunJob activeJob = job;
-            ProviderHttp.StreamResult<ProcessStats> response = sec.downloadCompanyFactsArchive(requestHeaders,
-                    body -> processArchive(body, activeJob, companiesByCik, lockToken));
+            ProviderHttp.StreamResult<Path> response = sec.downloadCompanyFactsArchive(requestHeaders,
+                    body -> cacheArchive(body.inputStream()));
+            archiveFile = response.value();
             if (response.notModified()) {
                 jdbc.update("""
                         UPDATE sec_bulk_ingestion_jobs SET status = 'NOT_MODIFIED', finished_at = now(),
@@ -112,7 +142,10 @@ public class SecBulkCompanyFactsIngestionService {
                 return;
             }
 
-            ProcessStats result = response.value();
+            ProcessStats result;
+            try (InputStream archive = Files.newInputStream(archiveFile)) {
+                result = processArchive(archive, response.etag(), response.lastModified(), activeJob, companiesByCik, lockToken);
+            }
             int unresolvedFailures = jdbc.queryForObject("""
                     SELECT COUNT(*) FROM sec_bulk_ingestion_failures WHERE job_id = ? AND resolved_at IS NULL
                     """, Integer.class, job.id());
@@ -135,20 +168,24 @@ public class SecBulkCompanyFactsIngestionService {
             if (auditRun != null) audit.finish(auditRun, "FAILED", 0, 0, message);
             log.error("SEC bulk CompanyFacts ingestion failed: {}", message, e);
         } finally {
+            if (archiveFile != null) {
+                try { Files.deleteIfExists(archiveFile); }
+                catch (IOException e) { log.warn("Could not remove temporary SEC CompanyFacts archive file {}", archiveFile, e); }
+            }
             releaseLock(lockToken);
             running.set(false);
         }
     }
 
-    ProcessStats processArchive(ProviderHttp.StreamBody body, RunJob job, Map<String, CompanyRef> companiesByCik,
-            UUID lockToken) {
-        Set<String> processed = prepareArchiveVersion(job, body.headers().getETag(), body.headers().getFirst("Last-Modified"));
+    ProcessStats processArchive(InputStream archive, String etag, String lastModified, RunJob job,
+            Map<String, CompanyRef> companiesByCik, UUID lockToken) {
+        Set<String> processed = prepareArchiveVersion(job, etag, lastModified);
         List<String> errors = new ArrayList<>();
         int companiesProcessed = 0;
         int failureCount = 0;
         long factsInserted = 0;
         int checkpointCount = 0;
-        try (ZipInputStream zip = new ZipInputStream(body.inputStream())) {
+        try (ZipInputStream zip = new ZipInputStream(archive)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 Matcher matcher = CIK_ENTRY.matcher(entry.getName());
@@ -222,6 +259,23 @@ public class SecBulkCompanyFactsIngestionService {
         return new ProcessStats(companiesProcessed, factsInserted, failureCount, errors);
     }
 
+    private static Path cacheArchive(InputStream input) {
+        Path archive = null;
+        try {
+            archive = Files.createTempFile("alvestx-sec-companyfacts-", ".zip");
+            try (OutputStream output = Files.newOutputStream(archive)) {
+                input.transferTo(output);
+            }
+            return archive;
+        } catch (IOException e) {
+            if (archive != null) {
+                try { Files.deleteIfExists(archive); }
+                catch (IOException cleanupFailure) { e.addSuppressed(cleanupFailure); }
+            }
+            throw new IllegalStateException("Could not spool SEC CompanyFacts archive to temporary storage", e);
+        }
+    }
+
     private Set<String> prepareArchiveVersion(RunJob job, String responseEtag, String responseLastModified) {
         boolean metadataChanged = job.resuming() &&
                 ((!java.util.Objects.equals(job.etag(), responseEtag) && (job.etag() != null || responseEtag != null)) ||
@@ -292,6 +346,30 @@ public class SecBulkCompanyFactsIngestionService {
                 RETURNING 1
                 """, (rs, row) -> rs.getInt(1), JOB_KEY, token);
         return !acquired.isEmpty();
+    }
+
+    private void scheduleLeaseRetry() {
+        if (!hasRunningJob()) return;
+        Instant retryAt = clock.instant().plus(lockRetryDelay);
+        try {
+            taskScheduler.schedule(this::retryRunningJob, retryAt);
+            log.info("Scheduled SEC bulk CompanyFacts retry after active lease at {}", retryAt);
+        } catch (RuntimeException e) {
+            log.warn("Could not schedule SEC bulk CompanyFacts lease retry: {}", safeMessage(e));
+        }
+    }
+
+    private void retryRunningJob() {
+        if (hasRunningJob() && !requestImmediateRun()) {
+            log.info("SEC bulk CompanyFacts lease retry skipped: a run is already queued or running");
+        }
+    }
+
+    private boolean hasRunningJob() {
+        Boolean jobRunning = jdbc.queryForObject("""
+                SELECT COALESCE((SELECT status = 'RUNNING' FROM sec_bulk_ingestion_jobs ORDER BY id DESC LIMIT 1), FALSE)
+                """, Boolean.class);
+        return Boolean.TRUE.equals(jobRunning);
     }
 
     private void renewLock(UUID token) {

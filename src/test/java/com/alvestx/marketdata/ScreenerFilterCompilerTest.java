@@ -49,6 +49,18 @@ class ScreenerFilterCompilerTest {
                 new BigDecimal("100"), new BigDecimal("500"));
     }
 
+    @Test
+    void compilesCallOpenInterestChangeInPercentagePoints() {
+        FilterNode filter = condition("options.call_open_interest_change_percent", "GTE", "15");
+
+        ScreenerFilterCompiler.CompiledFilter compiled = compiler.compile(filter);
+
+        assertThat(compiled.sql()).contains("100 * option_metrics.call_open_interest_change_percent >= ?");
+        assertThat(compiled.sql()).doesNotContain("company_metric_latest");
+        assertThat(compiled.parameters()).containsExactly(new BigDecimal("15"));
+        assertThat(new ScreenerMetricRegistry().get("options.call_open_interest").requiresFinancialData()).isFalse();
+    }
+
     private static FilterNode group(String operator, List<FilterNode> conditions) {
         return new FilterNode(operator, conditions, null, null, null, null, null, null);
     }

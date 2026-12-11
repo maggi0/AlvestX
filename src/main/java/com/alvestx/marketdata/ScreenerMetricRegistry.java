@@ -17,6 +17,10 @@ public class ScreenerMetricRegistry {
         add(result, "company.ticker", "Ticker", "Company", "text", "SEC-mapped security symbol.", false);
         add(result, "company.name", "Company name", "Company", "text", "Company name from SEC company submissions.", false);
         add(result, "company.exchange", "Exchange", "Company", "text", "Listing exchange from the SEC ticker mapping.", false);
+        add(result, "options.call_open_interest", "Call open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected call contracts; coverage is watchlist-only.", true, false);
+        add(result, "options.put_open_interest", "Put open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected put contracts; coverage is watchlist-only.", true, false);
+        add(result, "options.put_call_open_interest_ratio", "Put/call open interest", "Options", "ratio", "Put open interest divided by call open interest for selected contracts on the latest reported date.", true, false);
+        add(result, "options.call_open_interest_change_percent", "Call OI change %", "Options", "percent", "Latest change in call open interest across contracts present on both reported dates; selected-contract coverage only.", true, false);
         add(result, "income.revenue", "Revenue", "Size", "currency", "SEC trailing-twelve-month revenue when four consecutive standalone quarters are available.", true);
         add(result, "balance.total_assets", "Total assets", "Size", "currency", "Latest reported balance-sheet assets.", true);
         add(result, "balance.cash_and_cash_equivalents", "Cash and cash equivalents", "Financial Health", "currency", "Latest reported cash balance.", true);
@@ -52,9 +56,14 @@ public class ScreenerMetricRegistry {
 
     private static void add(Map<String, MetricDefinition> target, String id, String label, String category,
             String unit, String description, boolean financial) {
+        add(target, id, label, category, unit, description, financial, financial);
+    }
+
+    private static void add(Map<String, MetricDefinition> target, String id, String label, String category,
+            String unit, String description, boolean numeric, boolean requiresFinancialData) {
         target.put(id, new MetricDefinition(id, label, category, unit, description,
-                financial ? List.of("GT", "GTE", "LT", "LTE", "EQ", "NEQ", "BETWEEN", "IN", "IS_NULL")
-                        : List.of("EQ", "NEQ", "IN", "IS_NULL"), financial));
+                numeric ? List.of("GT", "GTE", "LT", "LTE", "EQ", "NEQ", "BETWEEN", "IN", "IS_NULL")
+                        : List.of("EQ", "NEQ", "IN", "IS_NULL"), requiresFinancialData));
     }
 
     public record MetricDefinition(String id, String label, String category, String unit,
