@@ -12,6 +12,8 @@ ALPACA_OPTIONS_MIN_DTE=7
 ALPACA_OPTIONS_MAX_DTE=90
 ALPACA_OPTIONS_STRIKE_BAND_PERCENT=0.20
 ALPACA_OPTIONS_MAX_CONTRACTS_PER_UNDERLYING=80
+ALPACA_OPTIONS_MAX_SECURITIES_PER_RUN=100
+ALPACA_OPTIONS_RETRY_DELAY=PT1H
 EOD_AVAILABILITY_BUFFER=PT5H
 EOD_POLL_INTERVAL=PT1H
 ```
@@ -22,7 +24,7 @@ The historical option bars endpoint rejects an explicit `feed` query parameter. 
 
 ## Scheduling and retry behavior
 
-The EOD workflow uses `America/New_York`, the existing US equity holiday calendar, and a configurable buffer after the regular 4:00 PM close. It runs on an hourly poll by default. On a weekend or holiday the poll can retry the latest eligible trading date. A security/date marked successful is not requested again. Failed, pending, and recent `NO_DATA` states are retried; recovery for earlier dates is limited to seven calendar days.
+The EOD workflow uses `America/New_York`, the existing US equity holiday calendar, and a configurable buffer after the regular 4:00 PM close. It runs on an hourly poll by default. On a weekend or holiday the poll can retry the latest eligible trading date. Collection covers active securities in the SEC company universe, not only the watchlist. When an exact-date Tiingo close is unavailable, the collector requests the exact-date Alpaca stock bar, archives it in `daily_prices` with Alpaca provenance, and uses that reported close for contract selection and strategy returns. Each poll processes up to `ALPACA_OPTIONS_MAX_SECURITIES_PER_RUN` securities, rotating through active SEC listings by least-recently-attempted time without watchlist filtering. This bounds provider usage while expanding market coverage over successive polls. Failed, pending, and `NO_DATA` attempts become eligible again after `ALPACA_OPTIONS_RETRY_DELAY`; recovery for earlier dates is limited to seven calendar days. Migration `V17` tracks the attempt time used by the fair queue.
 
 ## Data sources and verified field limits
 
@@ -36,7 +38,7 @@ Alpaca's historical option bars endpoint is `GET /v1beta1/options/bars` and supp
 
 ## Storage and API
 
-Migration `V10` adds `option_contracts`, append-only `option_daily_observations`, and per-provider/security/date EOD state. Migration `V11` adds request duration, provider request ID, ticker, and record counts to provider request diagnostics, plus ingestion counters. Source payloads and retrieval times are retained. The selected-contract universe is limited by configuration, so these rows are not the complete options market.
+Migration `V10` adds `option_contracts`, append-only `option_daily_observations`, and per-provider/security/date EOD state. Migration `V11` adds request duration, provider request ID, ticker, and record counts to provider request diagnostics, plus ingestion counters. Migration `V16` archives provider-reported open interest by contract and reported date; `V17` tracks the last options collection attempt for bounded market-wide scheduling. Source payloads and retrieval times are retained. Both the securities per run and contracts per security are limited by configuration, so these rows are not the complete options market.
 
 Read views are exposed at `GET /api/research/data?view=...`, filtered by `ticker` or `securityId`:
 

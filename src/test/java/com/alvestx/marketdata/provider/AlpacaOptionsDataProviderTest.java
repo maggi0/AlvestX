@@ -31,4 +31,19 @@ class AlpacaOptionsDataProviderTest {
         var provider=new AlpacaOptionsDataProvider(http,"key","secret","https://data.alpaca.markets","https://api.alpaca.markets");
         assertThat(provider.dailyBars(java.util.List.of("X"),"2026-12-04").get("X").has("vw")).isFalse();
     }
+
+    @Test void fetchesExactDateUnderlyingBarsWithoutAssumingAFeed() throws Exception {
+        ProviderHttp http=mock(ProviderHttp.class);
+        when(http.get(eq("ALPACA"),argThat((String url)->url.contains("/v2/stocks/bars")&&url.contains("symbols=NVDA")),
+                eq("underlying-daily-bars"),anyMap())).thenReturn(mapper.readTree(
+                "{\"bars\":{\"NVDA\":[{\"t\":\"2026-12-07T21:00:00Z\",\"o\":245,\"h\":252,\"l\":244,\"c\":250,\"v\":123456}]}}"));
+        AlpacaOptionsDataProvider provider=new AlpacaOptionsDataProvider(http,"key","secret","https://data.alpaca.markets","https://api.alpaca.markets");
+
+        JsonNode bar=provider.underlyingDailyBar("NVDA","2026-12-07");
+
+        assertThat(bar.path("c").decimalValue()).isEqualByComparingTo("250");
+        verify(http).get(eq("ALPACA"),argThat((String url)->url.contains("symbols=NVDA")&&url.contains("timeframe=1Day")
+                &&url.contains("start=2026-12-07T05%3A00%3A00Z")&&url.contains("end=2026-12-08T05%3A00%3A00Z")
+                &&url.contains("adjustment=raw")&&!url.contains("feed=")),eq("underlying-daily-bars"),anyMap());
+    }
 }

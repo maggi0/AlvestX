@@ -5,6 +5,7 @@ import { ArrowLeft, RefreshCw } from "lucide-react";
 import CompanySearch from "../../company-search";
 import "../../screener/screener.css";
 import "./stock-detail.css";
+import "./stock-history.css";
 
 type WatchlistItem = {
   id: number; securityId: number; ticker: string; exchange: string; companyName: string; secCik: string; currency: string | null;
@@ -12,6 +13,7 @@ type WatchlistItem = {
   latestPriceDate: string | null; latestClose: number | null; priceProvider: string | null; priceQuality: string | null;
 };
 type DataRow = Record<string, unknown>;
+type HistoryDate = { date: string; datasets: string[] };
 type Section = { title: string; view: string; columns: [string, string][]; empty: string };
 
 const sections: Section[] = [
@@ -46,6 +48,8 @@ const dataTabs = [
 export default function StockDetail({ id }: { id: string }) {
   const [security, setSecurity] = useState<WatchlistItem | null>(null);
   const [rows, setRows] = useState<Record<string, DataRow[]>>({});
+  const [historyDates, setHistoryDates] = useState<HistoryDate[]>([]);
+  const [asOfDate, setAsOfDate] = useState("");
   const [periodView, setPeriodView] = useState("quarterly");
   const [activeTab, setActiveTab] = useState("financial-statements");
   const [loading, setLoading] = useState(true);
@@ -62,20 +66,23 @@ export default function StockDetail({ id }: { id: string }) {
       const response = await fetch(`/api/securities/${id}`, { cache: "no-store" });
       const detail: WatchlistItem = await response.json();
       if (requestId !== requestSequence.current) return;
-      if (!response.ok) throw new Error("Unable to load security details.");
       setSecurity(detail);
       const match = detail;
+      const historicalDate = (query: URLSearchParams) => {
+        if (asOfDate) query.set("asOfDate", asOfDate);
+        return query;
+      };
       const activeSections = sections.filter((section) => dataTabs.find((tab) => tab.id === activeTab)?.views.includes(section.view));
       const financialDataPromise = activeTab === "financial-statements" ? (async () => {
-        const query = new URLSearchParams({ view: "financial-statements", ticker: match.ticker,
-          securityId: String(match.securityId), period: periodView, limit: "1000" });
+        const query = historicalDate(new URLSearchParams({ view: "financial-statements", ticker: match.ticker,
+          securityId: String(match.securityId), period: periodView, limit: "1000" }));
         const dataResponse = await fetch(`/api/research/data?${query}`, { cache: "no-store" });
         const data: DataRow[] = await dataResponse.json();
         if (!dataResponse.ok) throw new Error("Unable to load normalized SEC financial statements.");
         return data;
       })() : Promise.resolve(null);
       const [results, financialData] = await Promise.all([Promise.all(activeSections.map(async (section) => {
-        const query = new URLSearchParams({ view: section.view, ticker: match.ticker, securityId: String(match.securityId), limit: "100" });
+        const query = historicalDate(new URLSearchParams({ view: section.view, ticker: match.ticker, securityId: String(match.securityId), limit: "100" }));
         const dataResponse = await fetch(`/api/research/data?${query}`, { cache: "no-store" });
         const data: DataRow[] = await dataResponse.json();
         if (!dataResponse.ok) throw new Error(`Unable to load ${section.title.toLowerCase()}.`);
@@ -90,7 +97,7 @@ export default function StockDetail({ id }: { id: string }) {
     } finally {
       if (requestId === requestSequence.current) setLoading(false);
     }
-  }, [activeTab, id, periodView]);
+  }, [activeTab, asOfDate, id, periodView]);
 
   async function toggleWatchlist() {
     if (!security) return;
@@ -121,9 +128,37 @@ export default function StockDetail({ id }: { id: string }) {
 
   useEffect(() => { setRows({}); }, [id]);
   useEffect(() => {
+    setHistoryDates([]);
+    setAsOfDate("");
+  }, [id]);
+  useEffect(() => {
     void load();
     return () => { requestSequence.current++; };
   }, [load]);
+  useEffect(() => {
+    if (!security) return;
+    let active = true;
+    const query = new URLSearchParams({ view: "history-dates", securityId: String(security.securityId), limit: "5000" });
+    fetch(`/api/research/data?${query}`, { cache: "no-store" }).then(async (response) => {
+      if (!response.ok) throw new Error("Historical availability is temporarily unavailable.");
+      return response.json() as Promise<{ date: string; dataset: string }[]>;
+    }).then((records) => {
+      if (!active) return;
+      const grouped = new Map<string, Set<string>>();
+      records.forEach((record) => {
+        const date = record.date.slice(0, 10);
+        const datasets = grouped.get(date) ?? new Set<string>();
+        datasets.add(record.dataset);
+        grouped.set(date, datasets);
+      });
+      const dates = Array.from(grouped, ([date, datasets]) => ({ date, datasets: Array.from(datasets).sort() }));
+      setHistoryDates(dates);
+      setAsOfDate((current) => current || dates[0]?.date || "");
+    }).catch(() => {
+      if (active) setHistoryDates([]);
+    });
+    return () => { active = false; };
+  }, [security?.securityId]);
 
   return <main className="stock-detail-shell">
     <header className="stock-detail-topbar"><a href="/" className="back-link"><ArrowLeft size={15}/> Back to watchlist</a><div className="stock-detail-tools"><CompanySearch/><button className="icon-button" onClick={() => void load()} aria-label="Refresh stock details"><RefreshCw size={15}/></button></div></header>
@@ -141,6 +176,13 @@ export default function StockDetail({ id }: { id: string }) {
           <article className="metric-card"><div className="metric-title">INSIDER TRANSACTIONS <span>FORM 4</span></div><div className="metric-value">{rows.insiders?.length ?? "—"}</div><div className="metric-foot">Collected transactions</div></article>
         </div>
         <nav className="stock-section-tabs" aria-label="Company data sections">{dataTabs.map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? "active" : ""} onClick={() => setActiveTab(tab.id)}>{tab.label}</button>)}</nav>
+        <section className="stock-history-control panel" aria-label="Historical data selection">
+          <div><strong>Collected data history</strong><p>Choose an archived date to view records available on or before that date. Latest gathered data is selected by default.</p></div>
+          <label><span>DATA AS OF</span><select value={asOfDate} onChange={(event) => setAsOfDate(event.target.value)} disabled={historyDates.length === 0}>
+            {historyDates.length === 0 && <option value="">No dated history available</option>}
+            {historyDates.map((item) => <option key={item.date} value={item.date}>{item.date} · {item.datasets.join(", ")}</option>)}
+          </select></label>
+        </section>
         <div className="stock-data-note">Provider observations retain source and reported dates. Options cover only selected contracts; the selected list is not the full chain. Missing data is unknown, not zero.</div>
         {activeTab === "financial-statements" && <section className="panel stock-data-panel">
           <div className="panel-header"><div><h2>SEC financial research</h2><p>Canonical metrics are mapped from SEC CompanyFacts. Calculated values show their formula; reported facts remain available in the advanced XBRL explorer below. Only reported or calculated metrics with valid source inputs are listed; unreported or unmapped metrics are unavailable, not zero.</p></div>
@@ -172,7 +214,7 @@ export default function StockDetail({ id }: { id: string }) {
         </section>}
         {sections.filter((section) => dataTabs.find((tab) => tab.id === activeTab)?.views.includes(section.view)).map((section) => <details className="panel stock-data-panel stock-data-details" key={section.view} open={section.view === "options-summary"}>
           <summary><strong>{section.title}</strong><span>{(rows[section.view] ?? []).length.toLocaleString()} records</span></summary>
-          <p className="stock-section-note">{rows[section.view]?.length === 100 ? "Showing up to 100 most recent records." : section.view === "options-summary" ? "Calculated totals cover selected contracts only. Estimated premium uses daily volume × VWAP × contract multiplier." : section.view === "option-contracts" ? "Selected contract metadata can be present even when no historical daily bars are available." : "Values are shown as collected from the provider."}</p>
+          <p className="stock-section-note">{section.view === "option-contracts" ? "This is the latest contract metadata, not a historical snapshot. Other views are limited to data collected on or before the selected date." : rows[section.view]?.length === 100 ? "Showing up to 100 records available on or before the selected date." : section.view === "options-summary" ? "Calculated totals cover selected contracts only. Estimated premium uses daily volume × VWAP × contract multiplier." : "Values are shown as collected from the provider, as of the selected date."}</p>
           <div className="table-wrap"><table className="stock-data-table"><thead><tr>{section.columns.map(([, label]) => <th key={label}>{label}</th>)}</tr></thead><tbody>
             {(rows[section.view] ?? []).map((row, index) => <tr key={`${String(row.accession ?? row.date ?? row.sourceRecordId ?? index)}-${index}`}>
               {section.columns.map(([key]) => <td key={key}>{key === "filingUrl" && row[key] ? <a href={String(row[key])} target="_blank" rel="noreferrer">Open filing</a> : display(row[key])}</td>)}

@@ -21,6 +21,58 @@ import org.springframework.jdbc.core.RowMapper;
 
 class AlpacaOptionsCollectionServiceRetryTest {
     @Test
+    void collectorTargetsTheActiveSecUniverseRatherThanOnlyWatchlistRows() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        AlpacaOptionsDataProvider provider = mock(AlpacaOptionsDataProvider.class);
+        IngestionAuditService audit = mock(IngestionAuditService.class);
+        java.util.concurrent.atomic.AtomicReference<String> selectionSql = new java.util.concurrent.atomic.AtomicReference<>();
+        boolean[] underlyingPriceStored = {false};
+        LocalDate targetDate = LocalDate.of(2026, 12, 7);
+        when(provider.isConfigured()).thenReturn(true);
+        when(provider.contracts("NVDA", "2026-12-14", "2027-03-07")).thenReturn(List.of());
+        when(provider.underlyingDailyBar("NVDA", targetDate.toString())).thenReturn(
+                new ObjectMapper().readTree("{\"t\":\"2026-12-07T21:00:00Z\",\"o\":245,\"h\":252,\"l\":244,\"c\":250,\"v\":123456}"));
+        doAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            RowMapper<?> mapper = invocation.getArgument(1);
+            java.sql.ResultSet resultSet = mock(java.sql.ResultSet.class);
+            if (sql.contains("FROM securities s JOIN companies c")) {
+                selectionSql.set(sql);
+                when(resultSet.getLong(1)).thenReturn(44L);
+                when(resultSet.getString(2)).thenReturn("NVDA");
+                when(resultSet.getString(3)).thenReturn("USD");
+            } else {
+                when(resultSet.getDate(1)).thenReturn(Date.valueOf(targetDate));
+            }
+            return List.of(mapper.mapRow(resultSet, 0));
+        }).when(jdbc).query(anyString(), any(RowMapper.class), any(Object[].class));
+        doAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            ResultSetExtractor<?> extractor = invocation.getArgument(1);
+            java.sql.ResultSet resultSet = mock(java.sql.ResultSet.class);
+            when(resultSet.next()).thenReturn(false);
+            return extractor.extractData(resultSet);
+        }).when(jdbc).query(anyString(), any(ResultSetExtractor.class), any(Object[].class));
+        doAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            if (sql.contains("INSERT INTO daily_prices")) underlyingPriceStored[0] = true;
+            return 1;
+        }).when(jdbc).update(anyString(), any(Object[].class));
+
+        AlpacaOptionsCollectionService service = new AlpacaOptionsCollectionService(jdbc, provider,
+                new UsEquityTradingCalendar(), audit, new ObjectMapper(),
+                Clock.fixed(Instant.parse("2026-12-08T02:00:00Z"), ZoneOffset.UTC),
+                Duration.ofHours(5), 7, 90, 0.20, 80, 100, Duration.ofHours(1));
+        service.collect();
+
+        assertThat(selectionSql.get()).contains("c.universe_source='SEC_EDGAR'", "LIMIT ?")
+                .doesNotContain("watchlist_items");
+        assertThat(underlyingPriceStored[0]).isTrue();
+        verify(provider).underlyingDailyBar("NVDA", targetDate.toString());
+        verify(provider).contracts("NVDA", "2026-12-14", "2027-03-07");
+    }
+
+    @Test
     void retriesARecentDatePreviouslyMarkedNoData() throws Exception {
         LocalDate targetDate=LocalDate.of(2026,12,7);
         JdbcTemplate jdbc=mock(JdbcTemplate.class);
@@ -38,7 +90,7 @@ class AlpacaOptionsCollectionServiceRetryTest {
             when(resultSet.getLong(1)).thenReturn(1L);
             when(resultSet.getString(2)).thenReturn("AAPL");
             return List.of(mapper.mapRow(resultSet,0));
-        }).when(jdbc).query(anyString(),any(RowMapper.class));
+        }).when(jdbc).query(anyString(),any(RowMapper.class),any(Object[].class));
         doAnswer(invocation->{
             RowMapper<LocalDate> mapper=invocation.getArgument(1);
             java.sql.ResultSet resultSet=mock(java.sql.ResultSet.class);
@@ -60,7 +112,7 @@ class AlpacaOptionsCollectionServiceRetryTest {
         }).when(jdbc).query(anyString(),any(ResultSetExtractor.class),any(Object[].class));
 
         AlpacaOptionsCollectionService service=new AlpacaOptionsCollectionService(jdbc,provider,new UsEquityTradingCalendar(),audit,
-                new ObjectMapper(),Clock.fixed(Instant.parse("2026-12-08T02:00:00Z"),ZoneOffset.UTC),Duration.ofHours(5),7,90,0.20,80);
+                new ObjectMapper(),Clock.fixed(Instant.parse("2026-12-08T02:00:00Z"),ZoneOffset.UTC),Duration.ofHours(5),7,90,0.20,80,100,Duration.ofHours(1));
         service.collect();
 
         verify(provider).contracts("AAPL","2026-12-14","2027-03-07");
@@ -95,7 +147,7 @@ class AlpacaOptionsCollectionServiceRetryTest {
             when(resultSet.getLong(1)).thenReturn(1L);
             when(resultSet.getString(2)).thenReturn("AAPL");
             return List.of(rowMapper.mapRow(resultSet,0));
-        }).when(jdbc).query(anyString(),any(RowMapper.class));
+        }).when(jdbc).query(anyString(),any(RowMapper.class),any(Object[].class));
         doAnswer(invocation->{
             RowMapper<LocalDate> rowMapper=invocation.getArgument(1);
             java.sql.ResultSet resultSet=mock(java.sql.ResultSet.class);
@@ -139,7 +191,7 @@ class AlpacaOptionsCollectionServiceRetryTest {
         }).when(jdbc).update(anyString(),any(Object[].class));
 
         AlpacaOptionsCollectionService service=new AlpacaOptionsCollectionService(jdbc,provider,new UsEquityTradingCalendar(),audit,
-                mapper,Clock.fixed(Instant.parse("2026-12-08T02:00:00Z"),ZoneOffset.UTC),Duration.ofHours(5),7,90,0.20,80);
+                mapper,Clock.fixed(Instant.parse("2026-12-08T02:00:00Z"),ZoneOffset.UTC),Duration.ofHours(5),7,90,0.20,80,100,Duration.ofHours(1));
         service.collect();
 
         assertThat(observationInsertValidated[0]).isTrue();

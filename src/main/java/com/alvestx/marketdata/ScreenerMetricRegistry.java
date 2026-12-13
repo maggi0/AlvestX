@@ -17,8 +17,8 @@ public class ScreenerMetricRegistry {
         add(result, "company.ticker", "Ticker", "Company", "text", "SEC-mapped security symbol.", false);
         add(result, "company.name", "Company name", "Company", "text", "Company name from SEC company submissions.", false);
         add(result, "company.exchange", "Exchange", "Company", "text", "Listing exchange from the SEC ticker mapping.", false);
-        add(result, "options.call_open_interest", "Call open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected call contracts; coverage is watchlist-only.", true, false);
-        add(result, "options.put_open_interest", "Put open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected put contracts; coverage is watchlist-only.", true, false);
+        add(result, "options.call_open_interest", "Call open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected call contracts across the collected SEC universe; unavailable until that security is collected.", true, false);
+        add(result, "options.put_open_interest", "Put open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected put contracts across the collected SEC universe; unavailable until that security is collected.", true, false);
         add(result, "options.put_call_open_interest_ratio", "Put/call open interest", "Options", "ratio", "Put open interest divided by call open interest for selected contracts on the latest reported date.", true, false);
         add(result, "options.call_open_interest_change_percent", "Call OI change %", "Options", "percent", "Latest change in call open interest across contracts present on both reported dates; selected-contract coverage only.", true, false);
         add(result, "income.revenue", "Revenue", "Size", "currency", "SEC trailing-twelve-month revenue when four consecutive standalone quarters are available.", true);

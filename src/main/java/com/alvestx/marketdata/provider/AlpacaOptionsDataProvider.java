@@ -91,6 +91,26 @@ public class AlpacaOptionsDataProvider {
         return result;
     }
 
+    public JsonNode underlyingDailyBar(String ticker, String date) {
+        java.time.LocalDate expectedDate = java.time.LocalDate.parse(date);
+        java.time.ZoneId marketZone = java.time.ZoneId.of("America/New_York");
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("symbols", ticker);
+        params.put("timeframe", "1Day");
+        params.put("start", expectedDate.atStartOfDay(marketZone).toInstant().toString());
+        params.put("end", expectedDate.plusDays(1).atStartOfDay(marketZone).toInstant().toString());
+        params.put("limit", "10000");
+        params.put("adjustment", "raw");
+        JsonNode response = http.get("ALPACA", marketDataBase + "/v2/stocks/bars?" + query(params),
+                "underlying-daily-bars", headers());
+        JsonNode bars = response.path("bars");
+        if (!bars.isObject()) throw new IllegalStateException("Alpaca underlying-daily-bars response is missing bars object");
+        JsonNode values = bars.path(ticker);
+        if (!values.isArray()) return null;
+        for (JsonNode value : values) if (onDate(value.path("t").asText(null), expectedDate)) return value;
+        return null;
+    }
+
     private static boolean onDate(String value,java.time.LocalDate expected) {
         try { return value!=null&&java.time.Instant.parse(value).atZone(java.time.ZoneId.of("America/New_York")).toLocalDate().equals(expected); }
         catch (RuntimeException invalidTimestamp) { return false; }
