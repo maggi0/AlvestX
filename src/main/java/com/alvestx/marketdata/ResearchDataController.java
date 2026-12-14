@@ -32,7 +32,7 @@ public class ResearchDataController {
                            p.open AS "open", p.high AS "high", p.low AS "low", p.close AS "close",
                            p.adjusted_close AS "adjustedClose", p.volume AS "volume", p.adjusted_volume AS "adjustedVolume",
                            p.dividend_per_share AS "dividendPerShare", p.split_factor AS "splitFactor",
-                           p.currency AS "currency", p.provider AS "provider", p.quality_status AS "quality",
+                           p.currency AS "currency", p.provider AS "provider", p.market_data_feed AS "marketDataFeed", p.quality_status AS "quality",
                            p.source_record_id AS "sourceRecordId", p.retrieved_at AS "retrievedAt"
                     FROM daily_prices p JOIN securities s ON s.id = p.security_id
                     WHERE (CAST(? AS varchar) IS NULL OR s.ticker = ?)

@@ -10,6 +10,7 @@
 - [x] Empty-by-default active watchlist and a separate SEC CIK/exchange market-wide universe; user watchlist membership does not control universe ingestion.
 - [x] Streamed SEC CompanyFacts bulk archive ingestion with ETag caching, per-CIK checkpoints, retryable failures, and shared SEC request pacing.
 - [x] SEC submissions/XBRL adapter, Tiingo daily EOD adapter, optional plan-configured FMP adapter.
+- [x] Market-wide Alpaca Basic IEX EOD prices with explicit feed provenance, shared request pacing, retryable gaps, and resumable date-range backfill.
 - [x] Provider attempt accounting, run records, retry/pacing, date-aware idempotence, trading calendar, and observed-data UI.
 - [x] Mocked provider response and US trading calendar unit tests.
 - [ ] PostgreSQL-backed ingestion coverage and deployment security.
@@ -21,8 +22,9 @@
 - [ ] Technical indicators from persisted daily prices.
 - [ ] Configurable factor scoring with values, dates, weights, and missingness.
 - [x] Precomputed normalized SEC metric projection, metric registry, validated nested-filter API, pagination/sorting, CSV export, and market-wide screener UI.
-- [ ] Market-wide market-data provider, price freshness, and valuation metrics; current price integration is watchlist-only.
-- [ ] Saved screens/presets and point-in-time historical screening.
+- [x] Broad IEX-only close/volume filters, latest-date coverage, and explicit price freshness in the market-wide screener.
+- [x] Persistent saved screens, company comparisons, and ten source-backed presets; currently two presets are executable and the other eight show their missing-data requirements.
+- [ ] Valuation snapshots, point-in-time historical screening, and consolidated-market price coverage.
 
 ## Phase 4 — Portfolio and risk
 - [ ] Transaction-sourced portfolios, holdings/cash, realized/unrealized returns, dividends.

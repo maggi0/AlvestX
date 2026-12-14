@@ -14,6 +14,8 @@ ALPACA_OPTIONS_STRIKE_BAND_PERCENT=0.20
 ALPACA_OPTIONS_MAX_CONTRACTS_PER_UNDERLYING=80
 ALPACA_OPTIONS_MAX_SECURITIES_PER_RUN=100
 ALPACA_OPTIONS_RETRY_DELAY=PT1H
+ALPACA_OPTIONS_MINIMUM_UNDERLYING_VOLUME=10000
+ALPACA_OPTIONS_VOLUME_REFRESH_DAYS=30
 EOD_AVAILABILITY_BUFFER=PT5H
 EOD_POLL_INTERVAL=PT1H
 ```
@@ -24,7 +26,7 @@ The historical option bars endpoint rejects an explicit `feed` query parameter. 
 
 ## Scheduling and retry behavior
 
-The EOD workflow uses `America/New_York`, the existing US equity holiday calendar, and a configurable buffer after the regular 4:00 PM close. It runs on an hourly poll by default. On a weekend or holiday the poll can retry the latest eligible trading date. Collection covers active securities in the SEC company universe, not only the watchlist. When an exact-date Tiingo close is unavailable, the collector requests the exact-date Alpaca stock bar, archives it in `daily_prices` with Alpaca provenance, and uses that reported close for contract selection and strategy returns. Each poll processes up to `ALPACA_OPTIONS_MAX_SECURITIES_PER_RUN` securities, rotating through active SEC listings by least-recently-attempted time without watchlist filtering. This bounds provider usage while expanding market coverage over successive polls. Failed, pending, and `NO_DATA` attempts become eligible again after `ALPACA_OPTIONS_RETRY_DELAY`; recovery for earlier dates is limited to seven calendar days. Migration `V17` tracks the attempt time used by the fair queue.
+The EOD workflow uses `America/New_York`, the existing US equity holiday calendar, and a configurable buffer after the regular 4:00 PM close. It runs on an hourly poll by default. On a weekend or holiday the poll can retry the latest eligible trading date. Collection screens active securities in the SEC company universe, not only the watchlist. Before requesting option contracts, the collector requires a provider-reported underlying daily share volume strictly greater than `ALPACA_OPTIONS_MINIMUM_UNDERLYING_VOLUME` (default 10,000). Missing volume is unknown, not zero: the stock bar is archived when available, and no options request is made until a valid volume is reported. Securities with unknown or older-than-`ALPACA_OPTIONS_VOLUME_REFRESH_DAYS` volume (default 30) are bootstrapped/refreshed in bounded batches; volume-qualified securities are prioritized for daily options collection. Below-threshold observations are recorded as `FILTERED`, not as provider errors. When an exact-date Tiingo close is unavailable, the collector requests the exact-date Alpaca stock bar, archives it in `daily_prices` with `market_data_feed='iex'`, and uses that reported close and volume for eligibility and contract selection. With Alpaca Basic, this gate can use IEX-only volume when no Tiingo bar is available; it is not consolidated US-market volume and cannot establish total-market liquidity. Each poll processes up to `ALPACA_OPTIONS_MAX_SECURITIES_PER_RUN` securities. Failed, pending, and `NO_DATA` attempts become eligible again after `ALPACA_OPTIONS_RETRY_DELAY`; recovery for earlier dates is limited to seven calendar days. Migrations `V17` and `V18` track fair queue attempts and the terminal `FILTERED` state; `V20` adds explicit IEX stock-price feed provenance and resumable price-backfill jobs.
 
 ## Data sources and verified field limits
 
@@ -38,7 +40,7 @@ Alpaca's historical option bars endpoint is `GET /v1beta1/options/bars` and supp
 
 ## Storage and API
 
-Migration `V10` adds `option_contracts`, append-only `option_daily_observations`, and per-provider/security/date EOD state. Migration `V11` adds request duration, provider request ID, ticker, and record counts to provider request diagnostics, plus ingestion counters. Migration `V16` archives provider-reported open interest by contract and reported date; `V17` tracks the last options collection attempt for bounded market-wide scheduling. Source payloads and retrieval times are retained. Both the securities per run and contracts per security are limited by configuration, so these rows are not the complete options market.
+Migration `V10` adds `option_contracts`, append-only `option_daily_observations`, and per-provider/security/date EOD state. Migration `V11` adds request duration, provider request ID, ticker, and record counts to provider request diagnostics, plus ingestion counters. Migration `V16` archives provider-reported open interest by contract and reported date; `V17` tracks the last options collection attempt for bounded market-wide scheduling; `V18` distinguishes expected volume-filtered securities from failed or completed collection. Source payloads and retrieval times are retained. Both the securities per run and contracts per security are limited by configuration, so these rows are not the complete options market.
 
 Read views are exposed at `GET /api/research/data?view=...`, filtered by `ticker` or `securityId`:
 
@@ -51,7 +53,7 @@ The application does not infer position opening/closing, classify options trades
 ## Enable and inspect
 
 1. Copy `.env.example` to `.env` and add Alpaca credentials.
-2. Select the Alpaca feed entitled by the account. `indicative` is the documented starting default.
+2. Alpaca stock daily bars explicitly request `iex`; the option-bar endpoint does not report its feed and that source remains `not_reported`.
 3. Configure the EOD buffer and polling interval to allow provider publication time.
 4. Start with `docker compose up --build`.
 5. Inspect `GET /api/ingestion/providers`, `GET /api/ingestion/runs`, and the research views above. The **Run collection** action includes Alpaca; it respects the configured EOD availability buffer. You can also queue Alpaca alone with `POST /api/admin/data-ingestion/alpaca/run`. Provider request errors and retry attempts are recorded in provider usage and run history.

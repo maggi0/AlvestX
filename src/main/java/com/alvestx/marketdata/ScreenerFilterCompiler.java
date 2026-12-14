@@ -18,6 +18,9 @@ public class ScreenerFilterCompiler {
             "options.put_open_interest", "option_metrics.put_open_interest",
             "options.put_call_open_interest_ratio", "option_metrics.put_call_open_interest_ratio",
             "options.call_open_interest_change_percent", "100 * option_metrics.call_open_interest_change_percent");
+    private static final Map<String, String> MARKET_PRICE_METRICS = Map.of(
+            "market.iex_eod_close", "market_price.close",
+            "market.iex_eod_volume", "market_price.volume");
     private static final Set<String> TEXT_METRICS = Set.of("company.ticker", "company.name", "company.exchange");
     private final ScreenerMetricRegistry registry;
 
@@ -77,6 +80,8 @@ public class ScreenerFilterCompiler {
     private String compileNumeric(FilterNode node, String operator, List<Object> parameters) {
         String optionExpression = OPTION_METRICS.get(node.metric());
         if (optionExpression != null) return compileOptionNumeric(node, operator, parameters, optionExpression);
+        String priceExpression = MARKET_PRICE_METRICS.get(node.metric());
+        if (priceExpression != null) return compileOptionNumeric(node, operator, parameters, priceExpression);
         if (operator.equals("IS_NULL")) {
             parameters.add(node.metric());
             return "NOT EXISTS (SELECT 1 FROM company_metric_latest cm WHERE cm.company_id = c.id AND cm.canonical_metric = ? AND cm.quality_status <> 'CONFLICTING_MAPPING')";

@@ -18,7 +18,8 @@ class IngestionSchedulerTest {
         DailyCollectionService prices = mock(DailyCollectionService.class);
         FmpCollectionService fmp = mock(FmpCollectionService.class);
         AlpacaOptionsCollectionService options = mock(AlpacaOptionsCollectionService.class);
-        IngestionScheduler scheduler = new IngestionScheduler(sec, prices, fmp, options,
+        AlpacaMarketWidePriceCollectionService alpacaPrices = mock(AlpacaMarketWidePriceCollectionService.class);
+        IngestionScheduler scheduler = new IngestionScheduler(sec, prices, fmp, options, alpacaPrices,
                 mock(TaskScheduler.class), false);
 
         scheduler.collectOnStartup();
@@ -31,13 +32,14 @@ class IngestionSchedulerTest {
         DailyCollectionService prices = mock(DailyCollectionService.class);
         FmpCollectionService fmp = mock(FmpCollectionService.class);
         AlpacaOptionsCollectionService options = mock(AlpacaOptionsCollectionService.class);
+        AlpacaMarketWidePriceCollectionService alpacaPrices = mock(AlpacaMarketWidePriceCollectionService.class);
         TaskScheduler taskScheduler = mock(TaskScheduler.class);
         AtomicReference<Runnable> queued = new AtomicReference<>();
         when(taskScheduler.schedule(any(Runnable.class), any(Instant.class))).thenAnswer(invocation -> {
             queued.set(invocation.getArgument(0));
             return null;
         });
-        IngestionScheduler scheduler = new IngestionScheduler(sec, prices, fmp, options, taskScheduler, false);
+        IngestionScheduler scheduler = new IngestionScheduler(sec, prices, fmp, options, alpacaPrices, taskScheduler, false);
 
         assertThat(scheduler.requestImmediateCollection()).isTrue();
         queued.get().run();
@@ -45,6 +47,7 @@ class IngestionSchedulerTest {
         verify(sec).pollWatchlist();
         verify(prices).collectPrices(true);
         verify(fmp).collectSupplementaryFundamentals();
+        verify(alpacaPrices).collectLatest();
         verify(options).collect();
     }
 }

@@ -13,6 +13,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -21,10 +24,17 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/screener")
 public class StockScreenerController {
     private final StockScreenerService screener;
+    private final ScreenerSavedScreenService savedScreens;
+    private final ScreenerComparisonService comparison;
+    private final ScreenerPresetRegistry presets;
     private final ObjectMapper objectMapper;
 
-    public StockScreenerController(StockScreenerService screener, ObjectMapper objectMapper) {
+    public StockScreenerController(StockScreenerService screener, ScreenerSavedScreenService savedScreens,
+            ScreenerComparisonService comparison, ScreenerPresetRegistry presets, ObjectMapper objectMapper) {
         this.screener = screener;
+        this.savedScreens = savedScreens;
+        this.comparison = comparison;
+        this.presets = presets;
         this.objectMapper = objectMapper;
     }
 
@@ -34,9 +44,39 @@ public class StockScreenerController {
     @GetMapping("/summary")
     public StockScreenerService.ScreenerSummary summary() { return screener.summary(); }
 
+    @GetMapping("/presets")
+    public List<ScreenerPresetRegistry.Preset> presets() { return presets.all(); }
+
     @PostMapping("/query")
     public StockScreenerService.ScreenerResult query(@RequestBody(required = false) StockScreenerRequest request) {
         return screener.query(request);
+    }
+
+    @PostMapping("/compare")
+    public ScreenerComparisonService.ComparisonResponse compare(
+            @RequestBody ScreenerComparisonService.ComparisonRequest request) {
+        return comparison.compare(request);
+    }
+
+    @GetMapping("/saved-screens")
+    public List<ScreenerSavedScreenService.SavedScreen> savedScreens() { return savedScreens.list(); }
+
+    @PostMapping("/saved-screens")
+    public ScreenerSavedScreenService.SavedScreen saveScreen(
+            @RequestBody ScreenerSavedScreenService.SaveScreenRequest request) {
+        return savedScreens.save(request);
+    }
+
+    @PutMapping("/saved-screens/{id}")
+    public ScreenerSavedScreenService.SavedScreen updateScreen(@PathVariable long id,
+            @RequestBody ScreenerSavedScreenService.SaveScreenRequest request) {
+        return savedScreens.update(id, request);
+    }
+
+    @DeleteMapping("/saved-screens/{id}")
+    public ResponseEntity<Void> deleteScreen(@PathVariable long id) {
+        savedScreens.delete(id);
+        return ResponseEntity.noContent().build();
     }
 
     @PostMapping(value = "/export", produces = "text/csv")

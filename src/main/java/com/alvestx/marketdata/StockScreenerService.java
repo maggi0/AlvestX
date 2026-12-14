@@ -12,7 +12,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class StockScreenerService {
-    private static final String OPTION_METRIC_JOINS = """
+    static final String OPTION_METRIC_JOINS = """
             LEFT JOIN LATERAL (
                 SELECT MAX(observation_date) AS latest_date
                 FROM option_open_interest_observations WHERE security_id = s.id
@@ -39,6 +39,16 @@ public class StockScreenerService {
                     AND oi_prior.observation_date = option_previous.previous_date
                 WHERE oi_now.security_id = s.id AND oi_now.observation_date = option_latest.latest_date
             ) option_metrics ON TRUE
+            """;
+    static final String MARKET_PRICE_JOINS = """
+            LEFT JOIN LATERAL (
+                SELECT observation_date, close, volume, currency, retrieved_at
+                FROM daily_prices
+                WHERE security_id = s.id AND provider = 'ALPACA' AND market_data_feed = 'iex'
+                  AND close > 0 AND volume >= 0
+                ORDER BY observation_date DESC, retrieved_at DESC
+                LIMIT 1
+            ) market_price ON TRUE
             """;
     private final JdbcTemplate jdbc;
     private final ScreenerMetricRegistry registry;
@@ -103,7 +113,7 @@ public class StockScreenerService {
         String where = String.join(" AND ", conditions);
         Long total = jdbc.queryForObject("""
                 SELECT COUNT(*) FROM companies c JOIN securities s ON s.company_id = c.id
-                """ + OPTION_METRIC_JOINS + " WHERE " + where, Long.class, parameters.toArray());
+                """ + OPTION_METRIC_JOINS + MARKET_PRICE_JOINS + " WHERE " + where, Long.class, parameters.toArray());
 
         Sort sort = input.sort();
         String sortMetric = sort == null || sort.metric() == null || sort.metric().isBlank() ? "company.ticker" : sort.metric();
@@ -118,6 +128,7 @@ public class StockScreenerService {
         else if (sortMetric.equals("company.name")) sortExpression = "c.legal_name";
         else if (sortMetric.equals("company.exchange")) sortExpression = "s.exchange";
         else if (sortMetric.startsWith("options.")) sortExpression = optionSortExpression(sortMetric);
+        else if (sortMetric.startsWith("market.")) sortExpression = marketPriceSortExpression(sortMetric);
         else {
             sortJoin = " LEFT JOIN company_metric_latest sort_metric ON sort_metric.company_id = c.id AND sort_metric.canonical_metric = ? ";
             queryParameters.add(sortMetric);
@@ -151,9 +162,15 @@ public class StockScreenerService {
                                'provider', 'ALPACA', 'calculated', TRUE, 'formula', 'Put OI / call OI for selected contracts', 'quality', 'CALCULATED'),
                            'options.call_open_interest_change_percent', jsonb_build_object('value', option_metrics.call_open_interest_change_percent,
                                'valueExact', option_metrics.call_open_interest_change_percent::text, 'unit', 'percent', 'periodEnd', option_latest.latest_date,
-                               'provider', 'ALPACA', 'calculated', TRUE, 'formula', 'Call OI change / prior call OI across matched contracts; displayed as percent', 'quality', 'CALCULATED')))::text AS "metrics"
+                               'provider', 'ALPACA', 'calculated', TRUE, 'formula', 'Call OI change / prior call OI across matched contracts; displayed as percent', 'quality', 'CALCULATED'),
+                           'market.iex_eod_close', jsonb_build_object('value', market_price.close, 'valueExact', market_price.close::text,
+                               'unit', 'currency', 'currency', market_price.currency, 'periodEnd', market_price.observation_date,
+                               'provider', 'ALPACA', 'feed', 'iex', 'adjustment', 'raw', 'quality', 'PROVIDER_REPORTED'),
+                           'market.iex_eod_volume', jsonb_build_object('value', market_price.volume, 'valueExact', market_price.volume::text,
+                               'unit', 'shares', 'periodEnd', market_price.observation_date,
+                               'provider', 'ALPACA', 'feed', 'iex', 'quality', 'PROVIDER_REPORTED')))::text AS "metrics"
                 FROM companies c JOIN securities s ON s.company_id = c.id
-                """ + OPTION_METRIC_JOINS + sortJoin + " WHERE " + where + " ORDER BY " + sortExpression + " " + direction +
+                """ + OPTION_METRIC_JOINS + MARKET_PRICE_JOINS + sortJoin + " WHERE " + where + " ORDER BY " + sortExpression + " " + direction +
                 " NULLS LAST, s.ticker ASC LIMIT ? OFFSET ?", queryParameters.toArray());
         return new ScreenerResult(rows, total == null ? 0 : total, page, size, input);
     }
@@ -173,12 +190,18 @@ public class StockScreenerService {
                        (SELECT started_at FROM sec_bulk_ingestion_jobs ORDER BY id DESC LIMIT 1) AS last_attempt,
                        COALESCE((SELECT entries_processed FROM sec_bulk_ingestion_jobs ORDER BY id DESC LIMIT 1), 0) AS entries_processed,
                        COALESCE((SELECT companies_processed FROM sec_bulk_ingestion_jobs ORDER BY id DESC LIMIT 1), 0) AS companies_processed,
-                       COALESCE((SELECT facts_inserted FROM sec_bulk_ingestion_jobs ORDER BY id DESC LIMIT 1), 0) AS facts_inserted
+                       COALESCE((SELECT facts_inserted FROM sec_bulk_ingestion_jobs ORDER BY id DESC LIMIT 1), 0) AS facts_inserted,
+                       (SELECT COUNT(DISTINCT p.security_id) FROM daily_prices p JOIN securities ps ON ps.id=p.security_id
+                            JOIN companies pc ON pc.id=ps.company_id WHERE p.provider='ALPACA' AND p.market_data_feed='iex'
+                              AND p.observation_date=(SELECT MAX(observation_date) FROM daily_prices WHERE provider='ALPACA' AND market_data_feed='iex')
+                              AND ps.is_active AND pc.universe_source='SEC_EDGAR') AS listings_with_iex_prices,
+                       (SELECT MAX(observation_date) FROM daily_prices WHERE provider='ALPACA' AND market_data_feed='iex') AS latest_iex_price_date
                 """, rs -> rs.next() ? new ScreenerSummary(rs.getLong("active_companies"), rs.getLong("active_securities"),
                 rs.getLong("companies_with_metrics"), rs.getTimestamp("last_success") == null ? null : rs.getTimestamp("last_success").toInstant(),
                 rs.getString("ingestion_status"), rs.getTimestamp("last_attempt") == null ? null : rs.getTimestamp("last_attempt").toInstant(),
-                rs.getLong("entries_processed"), rs.getLong("companies_processed"), rs.getLong("facts_inserted")) :
-                new ScreenerSummary(0, 0, 0, null, null, null, 0, 0, 0));
+                rs.getLong("entries_processed"), rs.getLong("companies_processed"), rs.getLong("facts_inserted"),
+                rs.getLong("listings_with_iex_prices"), rs.getDate("latest_iex_price_date") == null ? null : rs.getDate("latest_iex_price_date").toLocalDate()) :
+                new ScreenerSummary(0, 0, 0, null, null, null, 0, 0, 0, 0, null));
     }
 
     public List<MetricCoverage> metricCoverage() {
@@ -241,6 +264,23 @@ public class StockScreenerService {
                 coverage.put("options.call_open_interest_change_percent", rs.getLong("changes"));
             }
         });
+        jdbc.query("""
+                SELECT COUNT(DISTINCT s.company_id) FILTER (WHERE price.close IS NOT NULL) AS closes,
+                       COUNT(DISTINCT s.company_id) FILTER (WHERE price.volume IS NOT NULL) AS volumes
+                FROM securities s JOIN companies c ON c.id=s.company_id
+                LEFT JOIN LATERAL (
+                    SELECT close,volume FROM daily_prices
+                    WHERE security_id=s.id AND provider='ALPACA' AND market_data_feed='iex'
+                      AND close>0 AND volume>=0
+                    ORDER BY observation_date DESC,retrieved_at DESC LIMIT 1
+                ) price ON TRUE
+                WHERE s.is_active AND c.universe_source='SEC_EDGAR' AND c.universe_status<>'INACTIVE'
+                """, rs -> {
+            if (rs.next()) {
+                coverage.put("market.iex_eod_close", rs.getLong("closes"));
+                coverage.put("market.iex_eod_volume", rs.getLong("volumes"));
+            }
+        });
         return registry.all().stream().map(metric -> new MetricCoverage(metric.id(), metric.label(), metric.category(),
                 metric.unit(), metric.description(), metric.operators(), coverage.getOrDefault(metric.id(), 0L))).toList();
     }
@@ -260,13 +300,22 @@ public class StockScreenerService {
         };
     }
 
+    private static String marketPriceSortExpression(String metric) {
+        return switch (metric) {
+            case "market.iex_eod_close" -> "market_price.close";
+            case "market.iex_eod_volume" -> "market_price.volume";
+            default -> throw new IllegalArgumentException("Unsupported sort metric: " + metric);
+        };
+    }
+
     private static String placeholders(int count) { return java.util.stream.IntStream.range(0, count).mapToObj(ignored -> "?").collect(java.util.stream.Collectors.joining(",")); }
 
     public record ScreenerResult(List<Map<String, Object>> results, long total, int page, int size,
             StockScreenerRequest appliedFilters) { }
     public record ScreenerSummary(long activeCompanies, long activeSecurities, long companiesWithFinancialData,
             java.time.Instant lastSuccessfulUpdate, String ingestionStatus, java.time.Instant lastAttempt,
-            long entriesProcessed, long companiesProcessed, long factsInserted) { }
+            long entriesProcessed, long companiesProcessed, long factsInserted, long listingsWithIexPrices,
+            java.time.LocalDate latestIexPriceDate) { }
     public record MetricCoverage(String id, String label, String category, String unit, String description,
             List<String> operators, long companiesWithData) { }
 }

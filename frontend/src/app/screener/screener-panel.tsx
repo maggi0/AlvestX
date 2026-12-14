@@ -3,17 +3,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Download, Plus, Play, Trash2 } from "lucide-react";
+import "./saved-screens.css";
 
 type Metric = { id: string; label: string; category: string; unit: string; description: string; operators: string[]; companiesWithData: number };
-type Coverage = { activeCompanies: number; activeSecurities: number; companiesWithFinancialData: number; lastSuccessfulUpdate: string | null; ingestionStatus: string | null; lastAttempt: string | null; entriesProcessed?: number; companiesProcessed?: number; factsInserted?: number };
+type Coverage = { activeCompanies: number; activeSecurities: number; companiesWithFinancialData: number; lastSuccessfulUpdate: string | null; ingestionStatus: string | null; lastAttempt: string | null; entriesProcessed?: number; companiesProcessed?: number; factsInserted?: number; listingsWithIexPrices?: number; latestIexPriceDate?: string | null };
 type Condition = { metric: string; operator: string; value?: number; valueTo?: number; values?: number[]; valueText?: string; valuesText?: string[] };
 type FilterGroup = { operator: "AND" | "OR"; conditions: FilterNode[] };
 type FilterNode = Condition | FilterGroup;
 type Sort = { metric: string; direction: "ASC" | "DESC" };
 type ScreenRow = { companyId: number; cik: string; companyName: string; securityId: number; ticker: string; exchange: string; metricsUpdatedAt: string | null; metrics: string };
-type MetricValue = { value: number | string | null; valueExact: string | null; unit: string; currency: string | null; periodEnd: string; periodType: string; filingDate: string | null; sourceUrl: string | null; formula: string | null; provider: string };
+type MetricValue = { value: number | string | null; valueExact: string | null; unit: string; currency: string | null; periodEnd: string | null; periodType?: string; filingDate: string | null; sourceUrl: string | null; formula: string | null; provider: string };
+type SavedScreen = { id: number; name: string; description: string | null; definition: { search: string | null; filters: FilterGroup | null; sort: Sort | null; columns: string[] } };
+type Preset = { id: string; name: string; description: string; available: boolean; unavailableReason: string | null; definition: SavedScreen["definition"] | null };
 
-const defaultColumns = ["income.revenue", "ratios.revenue_yoy_growth", "ratios.gross_margin", "cashflow.free_cash_flow", "options.call_open_interest", "options.put_open_interest", "options.put_call_open_interest_ratio"];
+const defaultColumns = ["market.iex_eod_close", "market.iex_eod_volume", "income.revenue", "ratios.revenue_yoy_growth", "ratios.gross_margin", "cashflow.free_cash_flow", "options.call_open_interest", "options.put_open_interest", "options.put_call_open_interest_ratio"];
 
 export default function ScreenerPanel() {
   const [metrics, setMetrics] = useState<Metric[]>([]);
@@ -31,6 +34,15 @@ export default function ScreenerPanel() {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [addingTicker, setAddingTicker] = useState<string | null>(null);
+  const [savedScreens, setSavedScreens] = useState<SavedScreen[]>([]);
+  const [presets, setPresets] = useState<Preset[]>([]);
+  const [selectedScreenId, setSelectedScreenId] = useState("");
+  const [screenName, setScreenName] = useState("");
+  const [screenDescription, setScreenDescription] = useState("");
+  const [savingScreen, setSavingScreen] = useState(false);
+  const [selectedForComparison, setSelectedForComparison] = useState<Record<number, ScreenRow>>({});
+  const [comparisonRows, setComparisonRows] = useState<ScreenRow[] | null>(null);
+  const [comparing, setComparing] = useState(false);
   const initialQuery = useRef(false);
 
   const groupedMetrics = useMemo(() => metrics.reduce<Record<string, Metric[]>>((groups, metric) => {
@@ -38,12 +50,17 @@ export default function ScreenerPanel() {
     return groups;
   }, {}), [metrics]);
 
-  const runScreen = useCallback(async (nextPage = 0, sortOverride: Sort = sort) => {
+  const runScreen = useCallback(async (nextPage = 0, sortOverride: Sort = sort,
+    override?: Partial<SavedScreen["definition"]>) => {
     setLoading(true);
     setError("");
     setMessage("");
-    const activeFilters = pruneEmptyGroups(filters);
-    const body = { search, filters: activeFilters.conditions.length ? activeFilters : undefined, sort: sortOverride, page: nextPage, size };
+    const hasFilterOverride = override != null && Object.prototype.hasOwnProperty.call(override, "filters");
+    const hasSearchOverride = override != null && Object.prototype.hasOwnProperty.call(override, "search");
+    const activeFilterGroup = hasFilterOverride ? override?.filters : filters;
+    const activeFilters = pruneEmptyGroups(activeFilterGroup ?? { operator: "AND", conditions: [] });
+    const body = { search: hasSearchOverride ? override?.search ?? "" : search,
+      filters: activeFilters.conditions.length ? activeFilters : undefined, sort: sortOverride, page: nextPage, size };
     try {
       const response = await fetch("/api/screener/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       const result = await response.json();
@@ -55,6 +72,19 @@ export default function ScreenerPanel() {
       setError(reason instanceof Error ? reason.message : "Unable to run this screen.");
     } finally { setLoading(false); }
   }, [filters, search, size, sort]);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([
+      fetch("/api/screener/saved-screens", { cache: "no-store" }),
+      fetch("/api/screener/presets", { cache: "no-store" }),
+    ]).then(async ([savedResponse, presetsResponse]) => {
+      if (!savedResponse.ok || !presetsResponse.ok) throw new Error("Unable to load saved screens and presets.");
+      const [saved, availablePresets] = await Promise.all([savedResponse.json(), presetsResponse.json()]);
+      if (active) { setSavedScreens(saved); setPresets(availablePresets); }
+    }).catch(() => { if (active) setError("Unable to load saved screens and presets."); });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -116,6 +146,118 @@ export default function ScreenerPanel() {
     finally { setAddingTicker(null); }
   }
 
+  async function saveCurrentScreen() {
+    if (!screenName.trim()) {
+      setError("Enter a name before saving this screen.");
+      return;
+    }
+    setSavingScreen(true);
+    setError("");
+    setMessage("");
+    const activeFilters = pruneEmptyGroups(filters);
+    const payload = {
+      name: screenName,
+      description: screenDescription,
+      definition: {
+        search,
+        filters: activeFilters.conditions.length ? activeFilters : null,
+        sort,
+        columns: visibleColumns,
+        exchanges: null,
+        requireFinancialData: false,
+        requiredMetrics: null,
+      },
+    };
+    const selected = selectedScreenId;
+    try {
+      const response = await fetch(selected ? `/api/screener/saved-screens/${selected}` : "/api/screener/saved-screens", {
+        method: selected ? "PUT" : "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message ?? result.detail ?? "Unable to save this screen.");
+      setSavedScreens((current) => [...current.filter((item) => item.id !== result.id), result].sort((a, b) => a.name.localeCompare(b.name)));
+      setSelectedScreenId(String(result.id));
+      setScreenName(result.name);
+      setScreenDescription(result.description ?? "");
+      setMessage(selected ? "Saved screen updated." : "Screen saved on this AlvestX instance.");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to save this screen."); }
+    finally { setSavingScreen(false); }
+  }
+
+  function loadSavedScreen() {
+    const saved = savedScreens.find((item) => String(item.id) === selectedScreenId);
+    if (!saved) return;
+    const definition = saved.definition;
+    const nextSort = definition.sort ?? { metric: "company.ticker", direction: "ASC" as const };
+    setScreenName(saved.name);
+    setScreenDescription(saved.description ?? "");
+    setSearch(definition.search ?? "");
+    setFilters(definition.filters ?? { operator: "AND", conditions: [] });
+    setSort(nextSort);
+    setVisibleColumns(definition.columns?.length ? definition.columns : defaultColumns);
+    void runScreen(0, nextSort, definition);
+  }
+
+  async function deleteSavedScreen() {
+    if (!selectedScreenId) return;
+    setError("");
+    try {
+      const response = await fetch(`/api/screener/saved-screens/${selectedScreenId}`, { method: "DELETE" });
+      if (!response.ok) throw new Error("Unable to delete this saved screen.");
+      setSavedScreens((current) => current.filter((item) => String(item.id) !== selectedScreenId));
+      setSelectedScreenId("");
+      setScreenName("");
+      setScreenDescription("");
+      setMessage("Saved screen deleted.");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to delete this saved screen."); }
+  }
+
+  function applyPreset(preset: Preset) {
+    const definition = preset.definition;
+    if (!preset.available || !definition) return;
+    const nextSort = definition.sort ?? { metric: "company.ticker", direction: "ASC" as const };
+    setSelectedScreenId("");
+    setScreenName(preset.name);
+    setScreenDescription(preset.description);
+    setSearch(definition.search ?? "");
+    setFilters(definition.filters ?? { operator: "AND", conditions: [] });
+    setSort(nextSort);
+    setVisibleColumns(definition.columns?.length ? definition.columns : defaultColumns);
+    setComparisonRows(null);
+    void runScreen(0, nextSort, definition);
+  }
+
+  function toggleComparison(row: ScreenRow, checked: boolean) {
+    if (checked && Object.keys(selectedForComparison).length >= 5) {
+      setMessage("Compare up to five companies at a time.");
+      return;
+    }
+    setSelectedForComparison((current) => {
+      const next = { ...current };
+      if (checked) next[row.securityId] = row;
+      else delete next[row.securityId];
+      return next;
+    });
+    setComparisonRows(null);
+  }
+
+  async function runComparison() {
+    const securityIds = Object.keys(selectedForComparison).map(Number);
+    if (securityIds.length < 2) return;
+    setComparing(true);
+    setError("");
+    try {
+      const response = await fetch("/api/screener/compare", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ securityIds }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message ?? result.detail ?? "Unable to compare companies.");
+      setComparisonRows(result.companies ?? []);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to compare companies."); }
+    finally { setComparing(false); }
+  }
+
   function updateNode(path: number[], change: (node: FilterNode) => FilterNode) {
     setFilters((current) => editNode(current, path, change) as FilterGroup);
   }
@@ -155,15 +297,41 @@ export default function ScreenerPanel() {
   }
 
   const selectedMetrics = metrics.filter((metric) => visibleColumns.includes(metric.id));
+  const comparedMetricValues = comparisonRows?.map((row) => parseMetrics(row.metrics)) ?? [];
+  const comparisonMetrics = metrics.filter((metric) => metric.unit !== "text"
+    && comparedMetricValues.some((values) => values[metric.id]?.valueExact != null));
+  const selectedComparisonCount = Object.keys(selectedForComparison).length;
 
   return <>
     <div className="page-heading screener-page-heading"><div><div className="eyebrow">SEC COMPANY UNIVERSE · FINANCIAL RESEARCH</div><h1>Stock Screener</h1><p>Discover SEC-mapped companies beyond your watchlist. Results use precomputed financial metrics; missing data is unavailable, not zero.</p></div></div>
     <div className="metrics-grid screener-summary-grid">
       <SummaryCard label="SEC COMPANIES" value={coverage?.activeCompanies} foot={`${coverage?.activeSecurities ?? 0} active ticker listings`}/>
       <SummaryCard label="WITH FINANCIAL DATA" value={coverage?.companiesWithFinancialData} foot="Companies with normalized SEC metrics"/>
+      <SummaryCard label="ALPACA IEX BARS" value={coverage?.listingsWithIexPrices} foot={`Latest stored date: ${coverage?.latestIexPriceDate ?? "not collected"} · IEX-only feed`}/>
       <SummaryCard label="LAST SUCCESSFUL UPDATE" value={coverage?.lastSuccessfulUpdate ? new Date(coverage.lastSuccessfulUpdate).toLocaleString() : "—"} foot={`Latest job: ${coverage?.ingestionStatus ?? "not run"}`}/>
     </div>
     {coverage?.ingestionStatus === "RUNNING" && <div className="run-trigger-message" role="status">{coverage.companiesProcessed == null || coverage.factsInserted == null ? "The SEC market-wide import is running; progress details are unavailable from this API version." : `The SEC market-wide import is running: ${coverage.companiesProcessed.toLocaleString()} companies processed and ${coverage.factsInserted.toLocaleString()} raw facts stored.`} Normalized metric coverage updates as processing continues.</div>}
+    <section className="panel saved-screens-panel">
+      <div className="panel-header"><div><h2>Saved screens</h2><p>Reusable filter, sort, search, and column settings stored on this AlvestX instance.</p></div></div>
+      <div className="saved-screens-controls">
+        <label><span>LOAD A SCREEN</span><select value={selectedScreenId} onChange={(event) => setSelectedScreenId(event.target.value)}><option value="">Current configuration</option>{savedScreens.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <button type="button" className="secondary-button" onClick={loadSavedScreen} disabled={!selectedScreenId}>Load</button>
+        <button type="button" className="secondary-button" onClick={() => { setSelectedScreenId(""); setScreenName(""); setScreenDescription(""); }}>New screen</button>
+        <button type="button" className="secondary-button" onClick={() => void deleteSavedScreen()} disabled={!selectedScreenId}>Delete</button>
+      </div>
+      <div className="saved-screens-edit">
+        <label><span>SCREEN NAME</span><input value={screenName} maxLength={100} onChange={(event) => setScreenName(event.target.value)} placeholder="e.g. Revenue growth with low dilution"/></label>
+        <label><span>DESCRIPTION (OPTIONAL)</span><input value={screenDescription} maxLength={500} onChange={(event) => setScreenDescription(event.target.value)} placeholder="What this screen is intended to find"/></label>
+        <button type="button" className="primary-button" onClick={() => void saveCurrentScreen()} disabled={savingScreen}>{savingScreen ? "Saving…" : selectedScreenId ? "Update screen" : "Save screen"}</button>
+      </div>
+    </section>
+    <section className="panel screener-presets-panel">
+      <div className="panel-header"><div><h2>Strategy presets</h2><p>Available presets run through the same validated screener and return current stored data, not fixed result lists.</p></div></div>
+      <div className="screener-preset-grid">{presets.map((preset) => <article className={`screener-preset-card ${preset.available ? "" : "is-unavailable"}`} key={preset.id}>
+        <h3>{preset.name}</h3><p>{preset.description}</p>{preset.unavailableReason && <small>{preset.unavailableReason}</small>}
+        <button type="button" className="secondary-button" disabled={!preset.available} title={preset.unavailableReason ?? undefined} onClick={() => applyPreset(preset)}>{preset.available ? "Use preset" : "Data unavailable"}</button>
+      </article>)}</div>
+    </section>
     <section className="panel screener-panel">
       <div className="panel-header"><div><h2>Screen criteria</h2><p>Build nested AND/OR groups using the currently available, source-backed metrics.</p></div><button className="primary-button" onClick={() => void runScreen(0)} disabled={loading}><Play size={14}/>{loading ? "Screening…" : "Run screen"}</button></div>
       <div className="screener-search-row"><label className="screener-search"><span>SEARCH TICKER OR COMPANY</span><input value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void runScreen(0); }} placeholder="Ticker or company name"/></label>
@@ -174,25 +342,35 @@ export default function ScreenerPanel() {
       <div className="screener-actions"><button className="secondary-button" onClick={() => setFilters({ operator: "AND", conditions: [] })}>Reset filters</button><span>Percent filters use percentage points, e.g. `20` means 20%.</span></div>
     </section>
     <section className="panel screener-results-panel">
-      <div className="panel-header"><div><h2>Results <span className="screener-result-count">{total.toLocaleString()}</span></h2><p>SEC filing dates and period metadata remain available on each company detail page. Market prices and valuation metrics are unavailable until a market-data source covers this universe.</p></div><button className="secondary-button" onClick={() => void exportCsv()} disabled={exporting || total === 0}><Download size={14}/>{exporting ? "Preparing…" : "Export CSV"}</button></div>
+      <div className="panel-header"><div><h2>Results <span className="screener-result-count">{total.toLocaleString()}</span></h2><p>Prices and volume are Alpaca Basic IEX-only daily bars, not consolidated US market values; each listing shows its observation date. No market-cap or valuation multiples are inferred.</p></div><div className="screener-result-actions"><button className="secondary-button" onClick={() => void runComparison()} disabled={comparing || selectedComparisonCount < 2}>{comparing ? "Comparing…" : `Compare ${selectedComparisonCount}`}</button><button className="secondary-button" onClick={() => void exportCsv()} disabled={exporting || total === 0}><Download size={14}/>{exporting ? "Preparing…" : "Export CSV"}</button></div></div>
       {error && <div className="watchlist-error" role="alert">{error}</div>}{message && <div className="run-trigger-message" role="status">{message}</div>}
       <details className="screener-column-picker"><summary>Choose columns · {selectedMetrics.length} selected</summary><div className="screener-column-options">{metrics.filter((metric) => metric.unit !== "text").map((metric) => <label key={metric.id} title={`${metric.companiesWithData.toLocaleString()} companies currently have this metric`}><input type="checkbox" checked={visibleColumns.includes(metric.id)} onChange={() => setVisibleColumns((current) => current.includes(metric.id) ? current.filter((id) => id !== metric.id) : [...current, metric.id])}/>{metric.label} · {metric.companiesWithData.toLocaleString()}</label>)}</div></details>
-      <div className="table-wrap"><table className="stock-data-table screener-results-table"><thead><tr><th><button onClick={() => { const next = { metric: "company.ticker", direction: sort.metric === "company.ticker" && sort.direction === "ASC" ? "DESC" : "ASC" } as Sort; setSort(next); void runScreen(0, next); }}>Ticker</button></th><th>Company</th><th>Exchange</th>
-        {selectedMetrics.map((metric) => <th key={metric.id}><button onClick={() => { const next = { metric: metric.id, direction: sort.metric === metric.id && sort.direction === "ASC" ? "DESC" : "ASC" } as Sort; setSort(next); void runScreen(0, next); }}>{metric.label}{sort.metric === metric.id ? (sort.direction === "ASC" ? " ↑" : " ↓") : ""}</button></th>)}<th>Market data</th><th>Watchlist</th>
+      <div className="table-wrap"><table className="stock-data-table screener-results-table"><thead><tr><th>Compare</th><th><button onClick={() => { const next = { metric: "company.ticker", direction: sort.metric === "company.ticker" && sort.direction === "ASC" ? "DESC" : "ASC" } as Sort; setSort(next); void runScreen(0, next); }}>Ticker</button></th><th>Company</th><th>Exchange</th>
+        {selectedMetrics.map((metric) => <th key={metric.id}><button onClick={() => { const next = { metric: metric.id, direction: sort.metric === metric.id && sort.direction === "ASC" ? "DESC" : "ASC" } as Sort; setSort(next); void runScreen(0, next); }}>{metric.label}{sort.metric === metric.id ? (sort.direction === "ASC" ? " ↑" : " ↓") : ""}</button></th>)}<th>IEX close date</th><th>Watchlist</th>
       </tr></thead><tbody>
         {results.map((row) => {
           const rowMetrics = parseMetrics(row.metrics);
-          return <tr key={row.securityId}><td><a className="screener-ticker-link" href={`/stocks/${row.securityId}`}>{row.ticker}</a></td><td>{row.companyName}</td><td>{row.exchange}</td>
+          return <tr key={row.securityId}><td><input type="checkbox" aria-label={`Select ${row.ticker} for comparison`} checked={Boolean(selectedForComparison[row.securityId])} disabled={!selectedForComparison[row.securityId] && selectedComparisonCount >= 5} onChange={(event) => toggleComparison(row, event.target.checked)}/></td><td><a className="screener-ticker-link" href={`/stocks/${row.securityId}`}>{row.ticker}</a></td><td>{row.companyName}</td><td>{row.exchange}</td>
             {selectedMetrics.map((metric) => <td key={metric.id} title={rowMetrics[metric.id]?.formula ?? undefined}>{formatMetric(rowMetrics[metric.id], metric)}</td>)}
-            <td className="unavailable">Unavailable</td><td><button className="screener-add-button" onClick={() => void addToWatchlist(row)} disabled={addingTicker === row.ticker || row.exchange === "UNKNOWN"} title={row.exchange === "UNKNOWN" ? "The SEC mapping has no exchange suitable for watchlist collection." : undefined}>{addingTicker === row.ticker ? "Adding…" : "Add"}</button></td>
+            <td>{rowMetrics["market.iex_eod_close"]?.periodEnd ?? <span className="unavailable">N/A</span>}</td><td><button className="screener-add-button" onClick={() => void addToWatchlist(row)} disabled={addingTicker === row.ticker || row.exchange === "UNKNOWN"} title={row.exchange === "UNKNOWN" ? "The SEC mapping has no exchange suitable for watchlist collection." : undefined}>{addingTicker === row.ticker ? "Adding…" : "Add"}</button></td>
           </tr>;
         })}
-        {!loading && !results.length && <tr><td className="review-empty" colSpan={selectedMetrics.length + 5}>No companies match this screen, or the SEC universe has not been ingested yet. Missing values are not interpreted as zero.</td></tr>}
-        {loading && !results.length && <tr><td className="review-empty" colSpan={selectedMetrics.length + 5}>Loading precomputed company metrics…</td></tr>}
+        {!loading && !results.length && <tr><td className="review-empty" colSpan={selectedMetrics.length + 6}>No companies match this screen, or the SEC universe has not been ingested yet. Missing values are not interpreted as zero.</td></tr>}
+        {loading && !results.length && <tr><td className="review-empty" colSpan={selectedMetrics.length + 6}>Loading precomputed company metrics…</td></tr>}
       </tbody></table></div>
       <div className="screener-pagination"><span>Page {page + 1} · {total.toLocaleString()} listings</span><div><button className="secondary-button" disabled={page === 0 || loading} onClick={() => void runScreen(page - 1)}>Previous</button><button className="secondary-button" disabled={(page + 1) * size >= total || loading} onClick={() => void runScreen(page + 1)}>Next</button></div></div>
     </section>
-    <p className="screener-freshness-note">Financial values come from SEC CompanyFacts and may be historical, incomplete, or restated. This is a research tool; it does not execute trades. Forward estimates, market capitalization, valuation multiples, insider activity, and 13F ownership are not currently available in the market-wide screener.</p>
+    {comparisonRows && <section className="panel screener-comparison-panel">
+      <div className="panel-header"><div><h2>Company comparison</h2><p>Each value retains its reported period, currency/unit, and filing provenance. Different reporting periods or currencies are not normalized and should not be treated as directly equivalent.</p></div><button className="secondary-button" onClick={() => { setComparisonRows(null); setSelectedForComparison({}); }}>Clear comparison</button></div>
+      <div className="table-wrap"><table className="stock-data-table screener-comparison-table"><thead><tr><th>Metric</th>{comparisonRows.map((company) => <th key={company.securityId}><a className="screener-ticker-link" href={`/stocks/${company.securityId}`}>{company.ticker}</a><small>{company.companyName}</small></th>)}</tr></thead><tbody>
+        {comparisonMetrics.map((metric) => <tr key={metric.id}><th>{metric.label}<small>{metric.category}</small></th>{comparisonRows.map((company, index) => {
+          const value = comparedMetricValues[index]?.[metric.id];
+          return <td key={company.securityId}>{formatMetric(value, metric)}<small>{value?.periodEnd ? `${value.periodType ?? "Observed"} · ${value.periodEnd}${value.currency ? ` · ${value.currency}` : ` · ${value.unit}`}` : "No observation"}</small>{value?.sourceUrl && <a href={value.sourceUrl} target="_blank" rel="noreferrer">Source filing</a>}</td>;
+        })}</tr>)}
+        {!comparisonMetrics.length && <tr><td className="review-empty" colSpan={comparisonRows.length + 1}>No comparable stored metric values are available for these companies.</td></tr>}
+      </tbody></table></div>
+    </section>}
+    <p className="screener-freshness-note">Financial values come from SEC CompanyFacts and may be historical, incomplete, or restated. Alpaca Basic prices and volume use IEX-only observations and are not consolidated market data. Market capitalization, valuation multiples, insider activity, and 13F ownership are unavailable. This is a research tool; it does not execute trades.</p>
   </>;
 }
 

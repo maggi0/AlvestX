@@ -32,7 +32,7 @@ class AlpacaOptionsDataProviderTest {
         assertThat(provider.dailyBars(java.util.List.of("X"),"2026-12-04").get("X").has("vw")).isFalse();
     }
 
-    @Test void fetchesExactDateUnderlyingBarsWithoutAssumingAFeed() throws Exception {
+    @Test void fetchesExactDateUnderlyingBarsWithConfiguredIexFeed() throws Exception {
         ProviderHttp http=mock(ProviderHttp.class);
         when(http.get(eq("ALPACA"),argThat((String url)->url.contains("/v2/stocks/bars")&&url.contains("symbols=NVDA")),
                 eq("underlying-daily-bars"),anyMap())).thenReturn(mapper.readTree(
@@ -42,8 +42,31 @@ class AlpacaOptionsDataProviderTest {
         JsonNode bar=provider.underlyingDailyBar("NVDA","2026-12-07");
 
         assertThat(bar.path("c").decimalValue()).isEqualByComparingTo("250");
+        assertThat(provider.stockBarsFeedType()).isEqualTo("iex");
         verify(http).get(eq("ALPACA"),argThat((String url)->url.contains("symbols=NVDA")&&url.contains("timeframe=1Day")
                 &&url.contains("start=2026-12-07T05%3A00%3A00Z")&&url.contains("end=2026-12-08T05%3A00%3A00Z")
-                &&url.contains("adjustment=raw")&&!url.contains("feed=")),eq("underlying-daily-bars"),anyMap());
+                &&url.contains("adjustment=raw")&&url.contains("feed=iex")),eq("underlying-daily-bars"),anyMap());
+    }
+
+    @Test void requestsMultiSymbolIexStockBarsAndPaginates() throws Exception {
+        ProviderHttp http=mock(ProviderHttp.class);
+        when(http.get(eq("ALPACA"),contains("page_token="),eq("market-wide-stock-daily-bars"),anyMap()))
+                .thenReturn(mapper.readTree("""
+                        {"bars":{"MSFT":[{"t":"2026-12-07T21:00:00Z","o":40,"h":42,"l":39,"c":41,"v":200}]}}
+                        """));
+        when(http.get(eq("ALPACA"),argThat((String url)->url.contains("/v2/stocks/bars")&&!url.contains("page_token=")),
+                eq("market-wide-stock-daily-bars"),anyMap())).thenReturn(mapper.readTree("""
+                {"bars":{"AAPL":[{"t":"2026-12-07T21:00:00Z","o":10,"h":12,"l":9,"c":11,"v":100}]},"next_page_token":"next"}
+                """));
+        AlpacaOptionsDataProvider provider=new AlpacaOptionsDataProvider(http,"key","secret","https://data.alpaca.markets","https://api.alpaca.markets");
+
+        Map<String,JsonNode> bars=provider.stockDailyBars(java.util.List.of("AAPL","MSFT"),"2026-12-07");
+
+        assertThat(bars.keySet()).containsExactly("AAPL","MSFT");
+        assertThat(bars.get("AAPL").path("c").decimalValue()).isEqualByComparingTo("11");
+        verify(http,times(2)).get(eq("ALPACA"),argThat((String url)->url.contains("/v2/stocks/bars")
+                &&url.contains("symbols=AAPL%2CMSFT")&&url.contains("feed=iex")&&url.contains("adjustment=raw")
+                &&url.contains("start=2026-12-07T05%3A00%3A00Z")&&url.contains("end=2026-12-08T05%3A00%3A00Z")),
+                eq("market-wide-stock-daily-bars"),anyMap());
     }
 }

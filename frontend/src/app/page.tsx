@@ -1,20 +1,16 @@
-import { BarChart3, BriefcaseBusiness, ChevronDown, CircleHelp, LayoutDashboard, Search, Settings2, ShieldCheck, Sparkles, Telescope } from "lucide-react";
+import { ChevronDown, ShieldCheck } from "lucide-react";
 import WatchlistPanel from "./watchlist-panel";
 import DataReviewPanel from "./data-review-panel";
 import CompanySearch from "./company-search";
-
-const nav = [
-  { title: "Workspace", links: [{ name: "Dashboard", icon: LayoutDashboard, active: true, href: "/" }, { name: "Discover", icon: Telescope, href: "/screener" }, { name: "Screener", icon: Search, href: "/screener" }] },
-  { title: "Research", links: [{ name: "Collected data", icon: BarChart3, href: "#data-review" }, { name: "Strategy lab", icon: BarChart3, href: "/strategies" }, { name: "AI agents", icon: Sparkles, href: "#" }, { name: "Portfolio", icon: BriefcaseBusiness, href: "#" }, { name: "Risk analytics", icon: ShieldCheck, href: "#" }] },
-];
+import WorkspaceNavigation from "./workspace-navigation";
 
 export default function Home() {
   return <main className="app-shell">
     <aside className="sidebar">
-      <a className="brand" href="#"><span className="brand-mark">A</span><span>alvest<span className="brand-x">X</span><small>INVESTMENT INTELLIGENCE</small></span></a>
+      <a className="brand" href="/"><span className="brand-mark">A</span><span>alvest<span className="brand-x">X</span><small>INVESTMENT INTELLIGENCE</small></span></a>
       <div className="workspace-switch"><span className="workspace-icon">P</span><span>Personal workspace<small>Research environment</small></span><ChevronDown size={15}/></div>
-      <nav>{nav.map((section) => <section key={section.title}><p className="nav-label">{section.title}</p>{section.links.map(({ name, icon: Icon, active, href }) => <a key={name} className={`nav-link ${active ? "active" : ""}`} href={href}><Icon size={17}/>{name}{name === "AI agents" && <span className="soon">SOON</span>}</a>)}</section>)}</nav>
-      <div className="sidebar-bottom"><a className="nav-link" href="#"><Settings2 size={17}/>Settings</a><a className="nav-link" href="#"><CircleHelp size={17}/>Help & feedback</a><div className="profile"><div className="avatar">AX</div><span>Researcher<small>Personal account</small></span><ChevronDown size={15}/></div></div>
+      <WorkspaceNavigation active="dashboard"/>
+      <div className="sidebar-bottom"><div className="profile"><div className="avatar">AX</div><span>Researcher<small>Personal account</small></span><ChevronDown size={15}/></div></div>
     </aside>
     <section className="main-area">
       <header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>Dashboard</b></div><div className="top-actions"><CompanySearch/><span className="market-status"><i/> US equity schedule</span></div></header>

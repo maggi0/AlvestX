@@ -15,12 +15,33 @@ class DailyCollectionServiceTest {
         LocalDate requestedSession = LocalDate.of(2026, 12, 7);
         DailyBar priorBar = bar(priorSession);
 
-        assertThat(DailyCollectionService.containsObservationDate(List.of(priorBar), requestedSession)).isFalse();
-        assertThat(DailyCollectionService.containsObservationDate(List.of(priorBar, bar(requestedSession)), requestedSession)).isTrue();
+        assertThat(DailyCollectionService.containsUsableObservationDate(List.of(priorBar), requestedSession)).isFalse();
+        assertThat(DailyCollectionService.containsUsableObservationDate(List.of(priorBar, bar(requestedSession)), requestedSession)).isTrue();
+    }
+
+    @Test
+    void doesNotTreatADailyBarWithoutCloseOrVolumeAsCollected() {
+        LocalDate requestedSession = LocalDate.of(2026, 12, 7);
+
+        assertThat(DailyCollectionService.containsUsableObservationDate(List.of(barWithoutVolume(requestedSession)), requestedSession)).isFalse();
+        assertThat(DailyCollectionService.containsUsableObservationDate(List.of(barWithoutClose(requestedSession)), requestedSession)).isFalse();
     }
 
     private static DailyBar bar(LocalDate date) {
-        return new DailyBar(date, null, null, null, null, null, null, null, null, null, null, null, null,
+        return new DailyBar(date, new java.math.BigDecimal("1"), new java.math.BigDecimal("2"), new java.math.BigDecimal("0.5"),
+                new java.math.BigDecimal("1.5"), new java.math.BigDecimal("10001"), null, null, null, null, null, null, null,
+                new ObjectMapper().createObjectNode());
+    }
+
+    private static DailyBar barWithoutVolume(LocalDate date) {
+        return new DailyBar(date, new java.math.BigDecimal("1"), new java.math.BigDecimal("2"), new java.math.BigDecimal("0.5"),
+                new java.math.BigDecimal("1.5"), null, null, null, null, null, null, null, null,
+                new ObjectMapper().createObjectNode());
+    }
+
+    private static DailyBar barWithoutClose(LocalDate date) {
+        return new DailyBar(date, new java.math.BigDecimal("1"), new java.math.BigDecimal("2"), new java.math.BigDecimal("0.5"),
+                null, new java.math.BigDecimal("10001"), null, null, null, null, null, null, null,
                 new ObjectMapper().createObjectNode());
     }
 }

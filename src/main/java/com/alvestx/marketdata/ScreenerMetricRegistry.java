@@ -17,6 +17,8 @@ public class ScreenerMetricRegistry {
         add(result, "company.ticker", "Ticker", "Company", "text", "SEC-mapped security symbol.", false);
         add(result, "company.name", "Company name", "Company", "text", "Company name from SEC company submissions.", false);
         add(result, "company.exchange", "Exchange", "Company", "text", "Listing exchange from the SEC ticker mapping.", false);
+        add(result, "market.iex_eod_close", "IEX EOD close", "Market Data", "currency", "Latest valid unadjusted Alpaca IEX daily close; feed is IEX-only and is not consolidated US market pricing.", true, false);
+        add(result, "market.iex_eod_volume", "IEX EOD volume", "Market Data", "shares", "Latest valid Alpaca IEX daily share volume; IEX-only volume is not consolidated market volume.", true, false);
         add(result, "options.call_open_interest", "Call open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected call contracts across the collected SEC universe; unavailable until that security is collected.", true, false);
         add(result, "options.put_open_interest", "Put open interest", "Options", "contracts", "Latest Alpaca-reported open interest for selected put contracts across the collected SEC universe; unavailable until that security is collected.", true, false);
         add(result, "options.put_call_open_interest_ratio", "Put/call open interest", "Options", "ratio", "Put open interest divided by call open interest for selected contracts on the latest reported date.", true, false);

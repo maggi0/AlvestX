@@ -30,7 +30,8 @@ public class AlpacaOptionsCollectionService {
     private final JdbcTemplate jdbc; private final AlpacaOptionsDataProvider provider; private final UsEquityTradingCalendar calendar;
     private final IngestionAuditService audit; private final ObjectMapper mapper; private final Clock clock;
     private final Duration availabilityBuffer, retryDelay;
-    private final int minDte, maxDte, maxContracts, maxSecuritiesPerRun;
+    private final int minDte, maxDte, maxContracts, maxSecuritiesPerRun, volumeRefreshDays;
+    private final long minimumUnderlyingVolume;
     private final double strikeBand;
 
     public AlpacaOptionsCollectionService(JdbcTemplate jdbc, AlpacaOptionsDataProvider provider, UsEquityTradingCalendar calendar,
@@ -41,10 +42,13 @@ public class AlpacaOptionsCollectionService {
             @Value("${providers.alpaca.options.strike-band-percent:0.20}") double strikeBand,
             @Value("${providers.alpaca.options.max-contracts-per-underlying:80}") int maxContracts,
             @Value("${providers.alpaca.options.max-securities-per-run:100}") int maxSecuritiesPerRun,
-            @Value("${providers.alpaca.options.retry-delay:PT1H}") Duration retryDelay) {
+            @Value("${providers.alpaca.options.retry-delay:PT1H}") Duration retryDelay,
+            @Value("${providers.alpaca.options.minimum-underlying-volume:10000}") long minimumUnderlyingVolume,
+            @Value("${providers.alpaca.options.volume-refresh-days:30}") int volumeRefreshDays) {
         this.jdbc=jdbc; this.provider=provider; this.calendar=calendar; this.audit=audit; this.mapper=mapper; this.clock=clock;
         this.availabilityBuffer=availabilityBuffer; this.minDte=minDte; this.maxDte=maxDte; this.strikeBand=strikeBand;
         this.maxContracts=maxContracts; this.maxSecuritiesPerRun=Math.max(1,maxSecuritiesPerRun); this.retryDelay=retryDelay;
+        this.minimumUnderlyingVolume=Math.max(0,minimumUnderlyingVolume); this.volumeRefreshDays=Math.max(1,volumeRefreshDays);
     }
 
     public void collect() {
@@ -53,14 +57,27 @@ public class AlpacaOptionsCollectionService {
         List<Security> securities = jdbc.query("""
                 SELECT s.id,s.ticker,s.currency
                 FROM securities s JOIN companies c ON c.id=s.company_id
+                LEFT JOIN LATERAL (
+                    SELECT price.observation_date, price.volume
+                    FROM daily_prices price
+                    WHERE price.security_id=s.id AND price.observation_date<=?
+                      AND price.close>0
+                    ORDER BY price.observation_date DESC,
+                        CASE WHEN price.volume IS NOT NULL AND price.volume>=0 THEN 0 ELSE 1 END,
+                        CASE price.provider WHEN 'TIINGO' THEN 0 WHEN 'ALPACA' THEN 1 ELSE 2 END,
+                        price.retrieved_at DESC
+                    LIMIT 1
+                ) latest_price ON TRUE
                 WHERE s.is_active=TRUE AND c.universe_source='SEC_EDGAR' AND c.universe_status<>'INACTIVE'
+                  AND (latest_price.observation_date IS NULL OR latest_price.observation_date<?
+                       OR latest_price.volume IS NULL OR latest_price.volume<0 OR latest_price.volume>?)
                   AND (
                     NOT EXISTS (SELECT 1 FROM eod_provider_collection_state state
                         WHERE state.provider='ALPACA' AND state.dataset='options' AND state.security_id=s.id
                           AND state.observation_date=?)
                     OR EXISTS (SELECT 1 FROM eod_provider_collection_state state
                         WHERE state.provider='ALPACA' AND state.dataset='options' AND state.security_id=s.id
-                          AND state.observation_date=? AND state.status<>'SUCCEEDED'
+                          AND state.observation_date=? AND state.status NOT IN ('SUCCEEDED','FILTERED')
                           AND (state.last_attempted_at IS NULL OR state.last_attempted_at<=now()-make_interval(secs => CAST(? AS double precision))))
                     OR EXISTS (SELECT 1 FROM eod_provider_collection_state state
                         WHERE state.provider='ALPACA' AND state.dataset='options' AND state.security_id=s.id
@@ -69,18 +86,22 @@ public class AlpacaOptionsCollectionService {
                           AND (state.last_attempted_at IS NULL OR state.last_attempted_at<=now()-make_interval(secs => CAST(? AS double precision)))
                     )
                   )
-                ORDER BY (SELECT MAX(state.last_attempted_at) FROM eod_provider_collection_state state
+                ORDER BY CASE WHEN latest_price.volume>? THEN 0 ELSE 1 END,
+                         (SELECT MAX(state.last_attempted_at) FROM eod_provider_collection_state state
                           WHERE state.provider='ALPACA' AND state.dataset='options' AND state.security_id=s.id
                             AND state.observation_date>=? AND state.observation_date<=?) NULLS FIRST,
                          s.ticker
                 LIMIT ?
                 """, (rs,n)->new Security(rs.getLong(1),rs.getString(2),rs.getString(3)),
+                Date.valueOf(date), Date.valueOf(date.minusDays(volumeRefreshDays)), minimumUnderlyingVolume,
                 Date.valueOf(date), Date.valueOf(date), retryDelay.getSeconds(), Date.valueOf(date.minusDays(7)),
-                Date.valueOf(date), retryDelay.getSeconds(), Date.valueOf(date.minusDays(7)), Date.valueOf(date), maxSecuritiesPerRun);
+                Date.valueOf(date), retryDelay.getSeconds(), minimumUnderlyingVolume, Date.valueOf(date.minusDays(7)),
+                Date.valueOf(date), maxSecuritiesPerRun);
         if (securities.isEmpty()) log.info("No Alpaca option securities are due for collection; targetDate={}", date);
-        long run=audit.start("ALPACA","eod-options-"+date); int inserted=0,checked=0; List<String> errors=new ArrayList<>(); List<String> noData=new ArrayList<>();
-        log.info("Starting Alpaca EOD options collection targetDate={} universe=SEC_EDGAR selectedSecurities={} maxSecuritiesPerRun={} feedType={} tradingHost={} dte={}..{} strikeBand={} maxContracts={}",
-                date,securities.size(),maxSecuritiesPerRun,provider.historicalBarsFeedType(),provider.tradingHost(),minDte,maxDte,strikeBand,maxContracts);
+        long run=audit.start("ALPACA","eod-options-"+date); int inserted=0,checked=0; List<String> errors=new ArrayList<>();
+        List<String> noData=new ArrayList<>(); List<String> filtered=new ArrayList<>();
+        log.info("Starting Alpaca EOD options collection targetDate={} universe=SEC_EDGAR selectedSecurities={} maxSecuritiesPerRun={} minimumUnderlyingVolume={} volumeRefreshDays={} feedType={} tradingHost={} dte={}..{} strikeBand={} maxContracts={}",
+                date,securities.size(),maxSecuritiesPerRun,minimumUnderlyingVolume,volumeRefreshDays,provider.historicalBarsFeedType(),provider.tradingHost(),minDte,maxDte,strikeBand,maxContracts);
         for (Security security : securities) {
             checked++;
             List<LocalDate> dates=jdbc.query("""
@@ -89,29 +110,51 @@ public class AlpacaOptionsCollectionService {
                   AND (last_attempted_at IS NULL OR last_attempted_at<=now()-make_interval(secs => CAST(? AS double precision)))
                 UNION SELECT ? WHERE NOT EXISTS (SELECT 1 FROM eod_provider_collection_state state
                   WHERE state.provider='ALPACA' AND state.dataset='options' AND state.security_id=? AND state.observation_date=?
-                    AND (state.status='SUCCEEDED' OR state.last_attempted_at>now()-make_interval(secs => CAST(? AS double precision))))
+                    AND (state.status IN ('SUCCEEDED','FILTERED') OR state.last_attempted_at>now()-make_interval(secs => CAST(? AS double precision))))
                 ORDER BY observation_date
                 """,(rs,n)->rs.getDate(1).toLocalDate(),security.id(),Date.valueOf(date.minusDays(7)),Date.valueOf(date),
                 retryDelay.getSeconds(),Date.valueOf(date),security.id(),Date.valueOf(date),retryDelay.getSeconds());
-            for(LocalDate observationDate:dates) try { int securityInserted=collectSecurity(security,observationDate,noData); inserted+=securityInserted; log.info("Alpaca EOD options processed ticker={} observationDate={} inserted={}",security.ticker(),observationDate,securityInserted); }
+            for(LocalDate observationDate:dates) try { int securityInserted=collectSecurity(security,observationDate,noData,filtered); inserted+=securityInserted; log.info("Alpaca EOD options processed ticker={} observationDate={} inserted={}",security.ticker(),observationDate,securityInserted); }
             catch (Exception e) { String msg=safe(e); errors.add(security.ticker()+" "+observationDate+": "+msg); state(security.id(),observationDate,"FAILED",msg); log.error("Alpaca options collection failed ticker={} observationDate={} reason={}",security.ticker(),observationDate,msg); }
         }
         String status=!errors.isEmpty()?(checked==errors.size()?"FAILED":"PARTIAL"):noData.isEmpty()?"SUCCEEDED":"PARTIAL";
-        List<String> details=new ArrayList<>(errors); details.addAll(noData);
+        List<String> details=new ArrayList<>(errors); details.addAll(noData); details.addAll(filtered);
         audit.finish(run,status,checked,inserted,String.join("\n",details));
-        log.info("Finished Alpaca EOD options run={} targetDate={} status={} checked={} inserted={} errors={}",run,date,status,checked,inserted,errors.size());
+        log.info("Finished Alpaca EOD options run={} targetDate={} status={} checked={} inserted={} errors={} filteredBelowVolume={}",
+                run,date,status,checked,inserted,errors.size(),filtered.size());
     }
 
-    private int collectSecurity(Security security, LocalDate date, List<String> noData) throws Exception {
+    private int collectSecurity(Security security, LocalDate date, List<String> noData, List<String> filtered) throws Exception {
         String priorStatus=jdbc.query("SELECT status FROM eod_provider_collection_state WHERE provider='ALPACA' AND dataset='options' AND security_id=? AND observation_date=?",
                 rs->rs.next()?rs.getString(1):null,security.id(),Date.valueOf(date));
         if ("SUCCEEDED".equals(priorStatus)) return 0;
         if ("NO_DATA".equals(priorStatus)) log.info("Retrying Alpaca options collection previously marked NO_DATA ticker={} observationDate={}",security.ticker(),date);
         state(security.id(),date,"PENDING",null);
-        var price=jdbc.query("SELECT close,observation_date FROM daily_prices WHERE security_id=? AND observation_date=? AND close IS NOT NULL ORDER BY CASE provider WHEN 'TIINGO' THEN 0 ELSE 1 END,retrieved_at DESC LIMIT 1",
-                rs->rs.next()?new Underlying(rs.getBigDecimal(1),rs.getDate(2).toLocalDate()):null,security.id(),Date.valueOf(date));
-        if (price==null || price.close().signum()<=0) price=fetchAndStoreUnderlyingPrice(security,date);
-        if (price==null || price.close().signum()<=0) { state(security.id(),date,"FAILED","No provider-reported underlying close is available for strike selection"); throw new IllegalStateException("No provider-reported underlying close is available for contract selection"); }
+        var price=jdbc.query("""
+                SELECT close,observation_date,volume FROM daily_prices
+                WHERE security_id=? AND observation_date=? AND close IS NOT NULL AND close>0
+                ORDER BY CASE WHEN volume IS NOT NULL AND volume>=0 THEN 0 ELSE 1 END,
+                         CASE provider WHEN 'TIINGO' THEN 0 WHEN 'ALPACA' THEN 1 ELSE 2 END,retrieved_at DESC LIMIT 1
+                """, rs->rs.next()?new Underlying(rs.getBigDecimal(1),rs.getDate(2).toLocalDate(),rs.getBigDecimal(3)):null,
+                security.id(),Date.valueOf(date));
+        if (price==null || price.close()==null || price.close().signum()<=0 || price.volume()==null || price.volume().signum()<0)
+            price=fetchAndStoreUnderlyingPrice(security,date);
+        if (price==null || price.close()==null || price.close().signum()<=0) {
+            state(security.id(),date,"FAILED","No provider-reported underlying close is available for strike selection");
+            throw new IllegalStateException("No provider-reported underlying close is available for contract selection");
+        }
+        if (price.volume()==null || price.volume().signum()<0) {
+            state(security.id(),date,"FAILED","Provider did not report a valid underlying daily volume; volume eligibility is unknown");
+            throw new IllegalStateException("Provider did not report a valid underlying daily volume; volume eligibility is unknown");
+        }
+        if (price.volume().compareTo(java.math.BigDecimal.valueOf(minimumUnderlyingVolume))<=0) {
+            String reason=security.ticker()+" "+date+": underlying volume "+price.volume()+" is not greater than "+minimumUnderlyingVolume;
+            state(security.id(),date,"FILTERED",reason);
+            filtered.add(reason);
+            log.info("Skipping Alpaca options ticker={} observationDate={} volume={} minimumExclusive={}",
+                    security.ticker(),date,price.volume(),minimumUnderlyingVolume);
+            return 0;
+        }
         List<JsonNode> rawContracts=provider.contracts(security.ticker(),date.plusDays(minDte).toString(),date.plusDays(maxDte).toString());
         List<JsonNode> selected=selectContracts(rawContracts,price.close().doubleValue(),date);
         log.info("Alpaca contract selection ticker={} observationDate={} contractsReturned={} selected={} underlyingCloseDate={}",security.ticker(),date,rawContracts.size(),selected.size(),price.date());
@@ -125,6 +168,7 @@ public class AlpacaOptionsCollectionService {
             String symbol=contract.path("symbol").asText(); JsonNode bar=bars.get(symbol);
             if (bar == null) { missingBars++; continue; }
             count += saveObservation(security,contract,date,price,bar,null);
+            if (!hasCompleteOptionBar(bar)) missingBars++;
         }
         if (missingBars > 0) {
             String reason="Historical daily bars missing for "+missingBars+" of "+selected.size()+" selected contracts";
@@ -166,16 +210,28 @@ public class AlpacaOptionsCollectionService {
     private Underlying fetchAndStoreUnderlyingPrice(Security security,LocalDate date) throws Exception {
         JsonNode bar=provider.underlyingDailyBar(security.ticker(),date.toString());
         java.math.BigDecimal close=decimal(bar,"c");
-        if(bar==null||close==null||close.signum()<=0) return null;
-        String raw=mapper.writeValueAsString(bar);
+        if(bar==null) return null;
+        java.math.BigDecimal volume=decimal(bar,"v");
+        Map<String,Object> payload=new LinkedHashMap<>(); payload.put("feed",provider.stockBarsFeedType()); payload.put("adjustment","raw"); payload.put("bar",bar);
+        String raw=mapper.writeValueAsString(payload);
         String sourceId="alpaca:"+security.id()+":"+security.ticker()+":"+date+":"+sha(raw);
         jdbc.update("""
-            INSERT INTO daily_prices(security_id,provider,source_record_id,observation_date,currency,open,high,low,close,volume,raw_payload)
-            VALUES(?,'ALPACA',?,?,?, ?,?,?,?, ?,CAST(? AS jsonb))
+            INSERT INTO daily_prices(security_id,provider,source_record_id,observation_date,currency,market_data_feed,open,high,low,close,volume,raw_payload)
+            VALUES(?,'ALPACA',?,?,?,'iex', ?,?,?,?, ?,CAST(? AS jsonb))
             ON CONFLICT(provider,source_record_id) DO NOTHING
             """,security.id(),sourceId,Date.valueOf(date),security.currency(),decimal(bar,"o"),decimal(bar,"h"),decimal(bar,"l"),close,
-                decimal(bar,"v"),raw);
-        return new Underlying(close,date);
+                volume,raw);
+        return new Underlying(close,date,volume);
+    }
+
+    static boolean hasCompleteOptionBar(JsonNode bar) {
+        if (bar == null || bar.isNull() || timestampAny(bar.path("t").asText(null)) == null) return false;
+        for (String field : List.of("o", "h", "l", "c")) {
+            java.math.BigDecimal value=decimal(bar,field);
+            if (value==null || value.signum()<=0) return false;
+        }
+        java.math.BigDecimal volume=decimal(bar,"v");
+        return volume!=null && volume.signum()>=0;
     }
 
     private int saveObservation(Security security,JsonNode c,LocalDate date,Underlying underlying,JsonNode bar,JsonNode snapshot) throws Exception {
@@ -218,7 +274,7 @@ public class AlpacaOptionsCollectionService {
     }
     private void state(long id,LocalDate date,String status,String error){ jdbc.update("""
         INSERT INTO eod_provider_collection_state(provider,dataset,security_id,observation_date,status,error_summary,retrieved_at,last_attempted_at)
-        VALUES('ALPACA','options',?,?,?, ?,CASE WHEN ? IN ('SUCCEEDED','NO_DATA') THEN now() END,now())
+        VALUES('ALPACA','options',?,?,?, ?,CASE WHEN ? IN ('SUCCEEDED','NO_DATA','FILTERED') THEN now() END,now())
         ON CONFLICT(provider,dataset,security_id,observation_date) DO UPDATE SET status=EXCLUDED.status,error_summary=EXCLUDED.error_summary,
             retrieved_at=EXCLUDED.retrieved_at,last_attempted_at=now()
         """,id,Date.valueOf(date),status,error,status); }
@@ -232,5 +288,6 @@ public class AlpacaOptionsCollectionService {
     private static Timestamp timestampAny(String value){try{return value==null?null:Timestamp.from(java.time.Instant.parse(value));}catch(Exception e){return null;}}
     private static String sha(String x)throws Exception{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(x.getBytes(StandardCharsets.UTF_8)));}
     private static String safe(Exception e){return e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();}
-    private record Security(long id,String ticker,String currency){} private record Underlying(java.math.BigDecimal close,LocalDate date){}
+    private record Security(long id,String ticker,String currency){}
+    private record Underlying(java.math.BigDecimal close,LocalDate date,java.math.BigDecimal volume){}
 }

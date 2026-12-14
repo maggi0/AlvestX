@@ -36,8 +36,12 @@ public class StrategyComparisonService {
 
     public Comparison compare(StrategyComparisonRequest request) {
         List<StrategySpec> strategies = validate(request);
+        int candidatePage = request.candidatePage() == null ? 0 : request.candidatePage();
+        int candidatePageSize = request.candidatePageSize() == null ? 25 : request.candidatePageSize();
+        if (candidatePage < 0 || candidatePage > 10_000) throw new IllegalArgumentException("Candidate page must be between 0 and 10000");
+        if (candidatePageSize < 1 || candidatePageSize > 100) throw new IllegalArgumentException("Candidate page size must be between 1 and 100");
         List<StrategyResult> results = new ArrayList<>();
-        for (StrategySpec strategy : strategies) results.add(run(strategy));
+        for (StrategySpec strategy : strategies) results.add(run(strategy, candidatePage, candidatePageSize));
         return new Comparison(results, coverage(), MINIMUM_MATCHED_CONTRACTS,
                 "Rules evaluate archived observations available on each signal date and combine their conditions with the selected AND/OR operator. " +
                 "Daily returns use stored sessions; SMA20 distance requires 20 stored sessions. Options OI change compares matched selected contracts " +
@@ -72,9 +76,100 @@ public class StrategyComparisonService {
         });
     }
 
-    private StrategyResult run(StrategySpec strategy) {
+    private StrategyResult run(StrategySpec strategy, int candidatePage, int candidatePageSize) {
         String predicate = strategy.conditions().stream().map(this::conditionSql).collect(Collectors.joining(" " + strategy.conditionOperator() + " "));
-        String sql = """
+        String sql = signalFeaturesCte() + """
+                , signal_candidates AS (
+                    SELECT signals.* FROM signal_features signals WHERE %s
+                ), eligible AS (
+                    SELECT security.ticker, signal.observation_date AS signal_date,
+                           entry_price.observation_date AS entry_date, exit_price.observation_date AS exit_date,
+                           100 * (exit_price.close - entry_price.close) / NULLIF(entry_price.close, 0) AS underlying_return_percent
+                    FROM signal_candidates signal
+                    JOIN securities security ON security.id = signal.security_id
+                    JOIN LATERAL (
+                        SELECT observation_date, close FROM price_series
+                        WHERE security_id = signal.security_id AND observation_date > signal.observation_date AND close > 0
+                        ORDER BY observation_date LIMIT 1
+                    ) entry_price ON TRUE
+                    JOIN LATERAL (
+                        SELECT observation_date, close FROM price_series
+                        WHERE security_id = signal.security_id AND observation_date >= entry_price.observation_date AND close > 0
+                        ORDER BY observation_date OFFSET ? LIMIT 1
+                    ) exit_price ON TRUE
+                ), outcome_summary AS (
+                    SELECT COUNT(*) AS completed_signals, COUNT(DISTINCT ticker) AS securities,
+                           AVG(underlying_return_percent) AS average_return_percent,
+                           percentile_cont(0.5) WITHIN GROUP (ORDER BY underlying_return_percent) AS median_return_percent,
+                           100.0 * COUNT(*) FILTER (WHERE underlying_return_percent > 0) / NULLIF(COUNT(*), 0) AS win_rate_percent,
+                           MIN(signal_date) AS first_signal_date, MAX(signal_date) AS latest_signal_date
+                    FROM eligible
+                ), latest_signals AS (
+                    SELECT DISTINCT ON (security_id) * FROM signal_features
+                    ORDER BY security_id, observation_date DESC
+                ), matching AS (
+                    SELECT signals.*, security.ticker, security.exchange, security.currency, company.legal_name
+                    FROM latest_signals signals
+                    JOIN securities security ON security.id = signals.security_id AND security.is_active = TRUE
+                    JOIN companies company ON company.id = security.company_id
+                        AND company.universe_source = 'SEC_EDGAR' AND company.universe_status <> 'INACTIVE'
+                    WHERE %s
+                ), candidate_count AS (
+                    SELECT COUNT(*) AS qualifying_stocks FROM matching
+                ), candidate_page AS (
+                    SELECT * FROM matching ORDER BY ticker LIMIT ? OFFSET ?
+                )
+                SELECT outcome_summary.completed_signals, outcome_summary.securities,
+                       outcome_summary.average_return_percent, outcome_summary.median_return_percent,
+                       outcome_summary.win_rate_percent, outcome_summary.first_signal_date,
+                       outcome_summary.latest_signal_date, candidate_count.qualifying_stocks,
+                       candidate_page.security_id, candidate_page.ticker, candidate_page.exchange, candidate_page.currency,
+                       candidate_page.legal_name, candidate_page.observation_date, candidate_page.close,
+                       candidate_page.return_1d_percent, candidate_page.return_5d_percent,
+                       candidate_page.sma20_distance_percent, candidate_page.call_oi_change_percent,
+                       candidate_page.put_call_oi_ratio, candidate_page.reported_purchases_30d,
+                       candidate_page.reported_sales_30d
+                FROM outcome_summary CROSS JOIN candidate_count
+                LEFT JOIN candidate_page ON TRUE
+                ORDER BY candidate_page.ticker
+                """.formatted(predicate, predicate);
+        List<Object> parameters = conditionParameters(strategy);
+        parameters.add(strategy.holdingSessions());
+        parameters.addAll(conditionParameters(strategy));
+        parameters.add(candidatePageSize);
+        parameters.add(candidatePage * candidatePageSize);
+        List<CandidateRow> candidateRows = jdbc.query(sql, (rs, row) -> {
+            long total = rs.getLong("qualifying_stocks");
+            StrategySummary summary = new StrategySummary(rs.getLong("completed_signals"), rs.getLong("securities"),
+                    rs.getBigDecimal("average_return_percent"), rs.getBigDecimal("median_return_percent"),
+                    rs.getBigDecimal("win_rate_percent"), localDate(rs.getDate("first_signal_date")),
+                    localDate(rs.getDate("latest_signal_date")));
+            if (rs.getObject("security_id") == null) return new CandidateRow(summary, total, null);
+            Map<String, BigDecimal> values = new LinkedHashMap<>();
+            values.put("price.return_1d_percent", rs.getBigDecimal("return_1d_percent"));
+            values.put("price.return_5d_percent", rs.getBigDecimal("return_5d_percent"));
+            values.put("technical.sma20_distance_percent", rs.getBigDecimal("sma20_distance_percent"));
+            values.put("options.call_oi_change_percent", rs.getBigDecimal("call_oi_change_percent"));
+            values.put("options.put_call_oi_ratio", rs.getBigDecimal("put_call_oi_ratio"));
+            values.put("insider.reported_purchases_30d", rs.getBigDecimal("reported_purchases_30d"));
+            values.put("insider.reported_sales_30d", rs.getBigDecimal("reported_sales_30d"));
+            StrategyCandidate candidate = new StrategyCandidate(rs.getLong("security_id"), rs.getString("ticker"),
+                    rs.getString("exchange"), rs.getString("legal_name"), rs.getString("currency"), localDate(rs.getDate("observation_date")),
+                    rs.getBigDecimal("close"), Collections.unmodifiableMap(values));
+            return new CandidateRow(summary, total, candidate);
+        }, parameters.toArray());
+        StrategySummary summary = candidateRows.getFirst().summary();
+        long qualifyingStockCount = candidateRows.getFirst().qualifyingStockCount();
+        List<StrategyCandidate> qualifyingStocks = candidateRows.stream().map(CandidateRow::candidate)
+                .filter(candidate -> candidate != null).toList();
+        return new StrategyResult(strategy.name(), strategy.conditions(), strategy.conditionOperator(), strategy.holdingSessions(),
+                summary.completedSignals(), summary.securities(), summary.averageReturnPercent(), summary.medianReturnPercent(),
+                summary.winRatePercent(), summary.firstSignalDate(), summary.latestSignalDate(), qualifyingStockCount,
+                candidatePage, candidatePageSize, qualifyingStocks);
+    }
+
+    private String signalFeaturesCte() {
+        return """
                 WITH price_series AS (
                     SELECT DISTINCT ON (security_id, observation_date) security_id, observation_date, close
                     FROM daily_prices WHERE close > 0
@@ -144,43 +239,17 @@ public class StrategyComparisonService {
                           AND filing.filed_at <= price.observation_date
                           AND insider_txn.transaction_date BETWEEN price.observation_date - 30 AND price.observation_date
                     ) insider ON TRUE
-                ), signal_candidates AS (
-                    SELECT signals.* FROM signal_features signals WHERE %s
-                ), eligible AS (
-                    SELECT security.ticker, signal.observation_date AS signal_date,
-                           entry_price.observation_date AS entry_date, exit_price.observation_date AS exit_date,
-                           100 * (exit_price.close - entry_price.close) / NULLIF(entry_price.close, 0) AS underlying_return_percent
-                    FROM signal_candidates signal
-                    JOIN securities security ON security.id = signal.security_id
-                    JOIN LATERAL (
-                        SELECT observation_date, close FROM price_series
-                        WHERE security_id = signal.security_id AND observation_date > signal.observation_date AND close > 0
-                        ORDER BY observation_date LIMIT 1
-                    ) entry_price ON TRUE
-                    JOIN LATERAL (
-                        SELECT observation_date, close FROM price_series
-                        WHERE security_id = signal.security_id AND observation_date >= entry_price.observation_date AND close > 0
-                        ORDER BY observation_date OFFSET ? LIMIT 1
-                    ) exit_price ON TRUE
                 )
-                SELECT COUNT(*) AS completed_signals, COUNT(DISTINCT ticker) AS securities,
-                       AVG(underlying_return_percent) AS average_return_percent,
-                       percentile_cont(0.5) WITHIN GROUP (ORDER BY underlying_return_percent) AS median_return_percent,
-                       100.0 * COUNT(*) FILTER (WHERE underlying_return_percent > 0) / NULLIF(COUNT(*), 0) AS win_rate_percent,
-                       MIN(signal_date) AS first_signal_date, MAX(signal_date) AS latest_signal_date
-                FROM eligible
-                """.formatted(MINIMUM_MATCHED_CONTRACTS, predicate);
+                """.formatted(MINIMUM_MATCHED_CONTRACTS);
+    }
+
+    private static List<Object> conditionParameters(StrategySpec strategy) {
         List<Object> parameters = new ArrayList<>();
         for (SignalCondition condition : strategy.conditions()) {
             parameters.add(condition.value());
             if ("BETWEEN".equals(condition.operator())) parameters.add(condition.valueTo());
         }
-        parameters.add(strategy.holdingSessions());
-        return jdbc.query(sql, (rs, row) -> new StrategyResult(strategy.name(), strategy.conditions(),
-                strategy.conditionOperator(), strategy.holdingSessions(), rs.getLong("completed_signals"), rs.getLong("securities"),
-                rs.getBigDecimal("average_return_percent"), rs.getBigDecimal("median_return_percent"),
-                rs.getBigDecimal("win_rate_percent"), localDate(rs.getDate("first_signal_date")),
-                localDate(rs.getDate("latest_signal_date"))), parameters.toArray()).getFirst();
+        return parameters;
     }
 
     private String conditionSql(SignalCondition condition) {
@@ -280,7 +349,9 @@ public class StrategyComparisonService {
 
     private static LocalDate localDate(Date value) { return value == null ? null : value.toLocalDate(); }
 
-    public record StrategyComparisonRequest(List<StrategySpec> strategies) { }
+    public record StrategyComparisonRequest(List<StrategySpec> strategies, Integer candidatePage, Integer candidatePageSize) {
+        public StrategyComparisonRequest(List<StrategySpec> strategies) { this(strategies, 0, 25); }
+    }
     public record StrategySpec(String name, List<SignalCondition> conditions, String conditionOperator, Integer holdingSessions,
             BigDecimal minimumCallOpenInterestIncreasePercent) {
         public StrategySpec(String name, BigDecimal minimumCallOpenInterestIncreasePercent, Integer holdingSessions) {
@@ -289,10 +360,16 @@ public class StrategyComparisonService {
     }
     public record SignalCondition(String metric, String operator, BigDecimal value, BigDecimal valueTo) { }
     public record SignalMetric(String id, String label, String category, String unit, boolean available, String description) { }
+    private record StrategySummary(long completedSignals, long securities, BigDecimal averageReturnPercent,
+            BigDecimal medianReturnPercent, BigDecimal winRatePercent, LocalDate firstSignalDate, LocalDate latestSignalDate) { }
+    private record CandidateRow(StrategySummary summary, long qualifyingStockCount, StrategyCandidate candidate) { }
+    public record StrategyCandidate(long securityId, String ticker, String exchange, String companyName, String currency, LocalDate signalDate,
+            BigDecimal latestClose, Map<String, BigDecimal> signalValues) { }
     public record StrategyResult(String name, List<SignalCondition> conditions, String conditionOperator, int holdingSessions,
             long completedSignals, long securities, BigDecimal averageUnderlyingReturnPercent,
             BigDecimal medianUnderlyingReturnPercent, BigDecimal winRatePercent,
-            LocalDate firstSignalDate, LocalDate latestSignalDate) { }
+            LocalDate firstSignalDate, LocalDate latestSignalDate, long qualifyingStockCount, int candidatePage,
+            int candidatePageSize, List<StrategyCandidate> qualifyingStocks) { }
     public record StrategyCoverage(long contractObservations, long securitiesWithOptions, long activeUniverseSecurities, long observationDates,
             LocalDate firstObservationDate, LocalDate latestObservationDate, long securitiesWithPrices) { }
     public record Comparison(List<StrategyResult> results, StrategyCoverage coverage, int minimumMatchedContracts,

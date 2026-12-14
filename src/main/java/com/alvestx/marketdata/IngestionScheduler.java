@@ -19,18 +19,24 @@ public class IngestionScheduler {
     private final DailyCollectionService prices;
     private final FmpCollectionService fmp;
     private final AlpacaOptionsCollectionService options;
+    private final AlpacaMarketWidePriceCollectionService alpacaPrices;
     private final TaskScheduler taskScheduler;
     private final boolean collectOnClosedDays;
     private final AtomicBoolean secRunning = new AtomicBoolean();
     private final AtomicBoolean pricesRunning = new AtomicBoolean();
     private final AtomicBoolean fmpRunning = new AtomicBoolean();
     private final AtomicBoolean eodRunning = new AtomicBoolean();
+    private final AtomicBoolean alpacaPriceRunning = new AtomicBoolean();
+    private final AtomicBoolean alpacaOptionsRunning = new AtomicBoolean();
+    private final AtomicBoolean alpacaBackfillRunning = new AtomicBoolean();
     private final AtomicBoolean manualRequestPending = new AtomicBoolean();
 
     public IngestionScheduler(SecIngestionService sec, DailyCollectionService prices, FmpCollectionService fmp,
-            AlpacaOptionsCollectionService options, TaskScheduler taskScheduler,
+            AlpacaOptionsCollectionService options, AlpacaMarketWidePriceCollectionService alpacaPrices,
+            TaskScheduler taskScheduler,
             @Value("${ingestion.schedule.collect-on-closed-days:${TIINGO_COLLECT_ON_CLOSED_DAYS:false}}") boolean collectOnClosedDays) {
-        this.sec = sec; this.prices = prices; this.fmp = fmp; this.options=options; this.taskScheduler = taskScheduler;
+        this.sec = sec; this.prices = prices; this.fmp = fmp; this.options=options; this.alpacaPrices=alpacaPrices;
+        this.taskScheduler = taskScheduler;
         this.collectOnClosedDays = collectOnClosedDays;
     }
 
@@ -55,7 +61,12 @@ public class IngestionScheduler {
             initialDelayString = "${ingestion.schedule.eod-initial-delay:PT10M}")
     public void collectEndOfDayData() {
         log.info("EOD provider poll triggered (market-close gate and availability buffer are evaluated by each collection service)");
-        runOnce("EOD Alpaca", eodRunning, options::collect);
+        runOnce("EOD Alpaca", eodRunning, this::collectAlpacaEod);
+    }
+
+    @Scheduled(fixedDelayString = "${providers.alpaca.prices.backfill-poll-interval:PT5M}")
+    public void processAlpacaPriceBackfill() {
+        runOnce("Alpaca IEX price backfill", alpacaBackfillRunning, alpacaPrices::processBackfillSlice);
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -75,7 +86,7 @@ public class IngestionScheduler {
                 try {
                     log.info("Running manually requested ingestion; forcing Tiingo price collection for the latest trading date");
                     collectAll(true);
-                    runOnce("EOD Alpaca", eodRunning, options::collect);
+                    runOnce("EOD Alpaca", eodRunning, this::collectAlpacaEod);
                 } finally {
                     manualRequestPending.set(false);
                 }
@@ -100,7 +111,7 @@ public class IngestionScheduler {
                 try {
                     switch(provider.toUpperCase(java.util.Locale.ROOT)) {
                         case "FMP" -> fmp.collectSupplementaryFundamentals();
-                        case "ALPACA" -> options.collect();
+                        case "ALPACA" -> collectAlpacaEod();
                     }
                 } catch(Exception e) { log.error("Manual {} ingestion failed",provider,e); }
                 finally { running.set(false); }
@@ -114,6 +125,11 @@ public class IngestionScheduler {
         if (forcePrices) runOnce("Tiingo", pricesRunning, () -> prices.collectPrices(true));
         else collectPrices();
         collectFmp();
+    }
+
+    private void collectAlpacaEod() {
+        runOnce("Alpaca market-wide IEX prices", alpacaPriceRunning, alpacaPrices::collectLatest);
+        runOnce("Alpaca EOD options", alpacaOptionsRunning, options::collect);
     }
 
     private void runOnce(String provider, AtomicBoolean running, Runnable collection) {

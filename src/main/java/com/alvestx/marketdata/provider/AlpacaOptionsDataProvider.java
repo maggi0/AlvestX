@@ -14,6 +14,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class AlpacaOptionsDataProvider {
     private static final String HISTORICAL_BARS_FEED_TYPE = "not_reported";
+    private static final String STOCK_BARS_FEED_TYPE = "iex";
+    private static final int MAX_STOCK_SYMBOLS_PER_REQUEST = 100;
     private final ProviderHttp http;
     private final String key;
     private final String secret;
@@ -31,6 +33,7 @@ public class AlpacaOptionsDataProvider {
 
     public boolean isConfigured() { return !key.isBlank() && !secret.isBlank(); }
     public String historicalBarsFeedType() { return HISTORICAL_BARS_FEED_TYPE; }
+    public String stockBarsFeedType() { return STOCK_BARS_FEED_TYPE; }
     public String tradingHost() { return java.net.URI.create(tradingBase).getHost(); }
     private static String normalizeTradingBase(String value) {
         String base = value.replaceAll("/+\\z", "");
@@ -101,6 +104,7 @@ public class AlpacaOptionsDataProvider {
         params.put("end", expectedDate.plusDays(1).atStartOfDay(marketZone).toInstant().toString());
         params.put("limit", "10000");
         params.put("adjustment", "raw");
+        params.put("feed", STOCK_BARS_FEED_TYPE);
         JsonNode response = http.get("ALPACA", marketDataBase + "/v2/stocks/bars?" + query(params),
                 "underlying-daily-bars", headers());
         JsonNode bars = response.path("bars");
@@ -109,6 +113,49 @@ public class AlpacaOptionsDataProvider {
         if (!values.isArray()) return null;
         for (JsonNode value : values) if (onDate(value.path("t").asText(null), expectedDate)) return value;
         return null;
+    }
+
+    public Map<String, JsonNode> stockDailyBars(List<String> symbols, String date) {
+        Map<String, JsonNode> result = new LinkedHashMap<>();
+        java.time.LocalDate expectedDate = java.time.LocalDate.parse(date);
+        java.time.ZoneId marketZone = java.time.ZoneId.of("America/New_York");
+        String startTime = expectedDate.atStartOfDay(marketZone).toInstant().toString();
+        String endTime = expectedDate.plusDays(1).atStartOfDay(marketZone).toInstant().toString();
+        for (int offset = 0; offset < symbols.size(); offset += MAX_STOCK_SYMBOLS_PER_REQUEST) {
+            List<String> batch = symbols.subList(offset, Math.min(offset + MAX_STOCK_SYMBOLS_PER_REQUEST, symbols.size()));
+            java.util.Set<String> requested = java.util.Set.copyOf(batch);
+            String token = null;
+            do {
+                Map<String, String> params = new LinkedHashMap<>();
+                params.put("symbols", String.join(",", batch));
+                params.put("timeframe", "1Day");
+                params.put("start", startTime);
+                params.put("end", endTime);
+                params.put("limit", "10000");
+                params.put("adjustment", "raw");
+                params.put("feed", STOCK_BARS_FEED_TYPE);
+                if (token != null) params.put("page_token", token);
+                JsonNode response = http.get("ALPACA", marketDataBase + "/v2/stocks/bars?" + query(params),
+                        "market-wide-stock-daily-bars", headers());
+                JsonNode bars = response.path("bars");
+                if (!bars.isObject()) throw new IllegalStateException("Alpaca stock-daily-bars response is missing bars object");
+                bars.fields().forEachRemaining(entry -> {
+                    if (!requested.contains(entry.getKey())) return;
+                    JsonNode values = entry.getValue();
+                    if (!values.isArray()) throw new IllegalStateException("Alpaca stock bars entry is not an array for " + entry.getKey());
+                    for (JsonNode value : values) {
+                        if (!onDate(value.path("t").asText(null), expectedDate)) continue;
+                        JsonNode existing = result.get(entry.getKey());
+                        if (existing == null || value.path("t").asText().compareTo(existing.path("t").asText()) > 0) {
+                            result.put(entry.getKey(), value);
+                        }
+                    }
+                });
+                token = response.path("next_page_token").isMissingNode() || response.path("next_page_token").isNull()
+                        ? null : response.path("next_page_token").asText(null);
+            } while (token != null && !token.isBlank());
+        }
+        return result;
     }
 
     private static boolean onDate(String value,java.time.LocalDate expected) {

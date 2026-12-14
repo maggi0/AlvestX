@@ -21,10 +21,11 @@ public class SecurityDetailsController {
                 SELECT s.id, s.ticker, s.exchange, c.legal_name, trim(c.sec_cik) AS sec_cik, s.currency,
                        (c.universe_source = 'SEC_EDGAR' AND c.universe_status <> 'INACTIVE') AS in_sec_universe,
                        w.id AS watchlist_item_id, COALESCE(w.active, FALSE) AS watchlist_active,
-                       price.observation_date, price.close, price.provider AS price_provider, price.quality_status
+                       price.observation_date, price.close, price.provider AS price_provider,
+                       price.market_data_feed AS price_feed, price.quality_status
                 FROM securities s JOIN companies c ON c.id = s.company_id
                 LEFT JOIN watchlist_items w ON w.security_id = s.id
-                LEFT JOIN LATERAL (SELECT observation_date, close, provider, quality_status
+                LEFT JOIN LATERAL (SELECT observation_date, close, provider, market_data_feed, quality_status
                     FROM daily_prices WHERE security_id = s.id
                     ORDER BY observation_date DESC, retrieved_at DESC LIMIT 1) price ON TRUE
                 WHERE s.id = ?
@@ -33,7 +34,7 @@ public class SecurityDetailsController {
                 rs.getString("sec_cik"), rs.getString("currency"), rs.getBoolean("in_sec_universe"),
                 rs.getObject("watchlist_item_id", Long.class), rs.getBoolean("watchlist_active"),
                 rs.getDate("observation_date") == null ? null : rs.getDate("observation_date").toLocalDate(),
-                rs.getBigDecimal("close"), rs.getString("price_provider"), rs.getString("quality_status")), securityId);
+                rs.getBigDecimal("close"), rs.getString("price_provider"), rs.getString("price_feed"), rs.getString("quality_status")), securityId);
         if (matches.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Security not found");
         return matches.getFirst();
     }
@@ -61,7 +62,7 @@ public class SecurityDetailsController {
     public record SecurityDetails(long id, long securityId, String ticker, String exchange, String companyName,
             String secCik, String currency, boolean inSecUniverse, Long watchlistItemId, boolean active,
             java.time.LocalDate latestPriceDate, java.math.BigDecimal latestClose, String priceProvider,
-            String priceQuality) { }
+            String priceFeed, String priceQuality) { }
 
     public record SecuritySearchResult(long securityId, String ticker, String exchange, String companyName, String secCik) { }
 }

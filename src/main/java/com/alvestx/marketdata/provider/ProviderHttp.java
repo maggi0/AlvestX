@@ -223,8 +223,8 @@ public class ProviderHttp {
 
     private void pace(String provider) {
         Duration minimumInterval = minimumIntervals.getOrDefault(provider, Duration.ZERO);
-        if ("SEC_EDGAR".equals(provider)) {
-            long intervalMillis = Math.max(100, minimumInterval.toMillis());
+        if ("SEC_EDGAR".equals(provider) || "ALPACA".equals(provider)) {
+            long intervalMillis = Math.max("ALPACA".equals(provider) ? 320 : 100, minimumInterval.toMillis());
             Long waitMillis = jdbc.queryForObject("""
                     INSERT INTO provider_rate_limits(provider, next_permitted_at)
                     VALUES (?, clock_timestamp() + (? * INTERVAL '1 millisecond'))

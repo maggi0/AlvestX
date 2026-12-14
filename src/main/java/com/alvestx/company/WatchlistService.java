@@ -24,16 +24,17 @@ public class WatchlistService {
         String filter = Boolean.TRUE.equals(activeOnly) ? " WHERE w.active = TRUE AND s.is_active = TRUE" : "";
         return jdbc.query("""
                 SELECT w.id, s.id AS security_id, w.active, s.ticker, s.exchange, s.currency, c.legal_name, c.sec_cik,
-                       price.observation_date, price.close, price.provider AS price_provider, price.quality_status
+                       price.observation_date, price.close, price.provider AS price_provider,
+                       price.market_data_feed AS price_feed, price.quality_status
                 FROM watchlist_items w JOIN securities s ON s.id = w.security_id
                 JOIN companies c ON c.id = s.company_id
-                LEFT JOIN LATERAL (SELECT observation_date, close, provider, quality_status
+                LEFT JOIN LATERAL (SELECT observation_date, close, provider, market_data_feed, quality_status
                     FROM daily_prices WHERE security_id = s.id ORDER BY observation_date DESC, retrieved_at DESC LIMIT 1) price ON TRUE
                 """ + filter + " ORDER BY s.ticker, s.exchange", (rs, row) -> new WatchlistSecurity(
                 rs.getLong("id"), rs.getLong("security_id"), rs.getString("ticker"), rs.getString("exchange"), rs.getString("legal_name"),
                 rs.getString("sec_cik").trim(), rs.getString("currency").trim(), rs.getBoolean("active"),
                 rs.getDate("observation_date") == null ? null : rs.getDate("observation_date").toLocalDate(),
-                rs.getBigDecimal("close"), rs.getString("price_provider"), rs.getString("quality_status")));
+                rs.getBigDecimal("close"), rs.getString("price_provider"), rs.getString("price_feed"), rs.getString("quality_status")));
     }
 
     @Transactional
@@ -109,7 +110,7 @@ public class WatchlistService {
 
     public record WatchlistSecurity(long id, long securityId, String ticker, String exchange, String companyName,
             String secCik, String currency, boolean active, java.time.LocalDate latestPriceDate,
-            java.math.BigDecimal latestClose, String priceProvider, String priceQuality) { }
+            java.math.BigDecimal latestClose, String priceProvider, String priceFeed, String priceQuality) { }
 
     private record SecurityMapping(long id, long companyId) { }
 

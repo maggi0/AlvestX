@@ -136,10 +136,13 @@ public class DailyCollectionService {
                 inserted += securityInserted;
                 log.info("Tiingo response ticker={} bars={} inserted={} firstDate={} lastDate={}", security.ticker(), bars.size(), securityInserted,
                         bars.isEmpty() ? null : bars.get(0).date(), bars.isEmpty() ? null : bars.get(bars.size() - 1).date());
-                if (containsObservationDate(bars, observationDate)) {
+                if (containsUsableObservationDate(bars, observationDate)) {
                     updateCollectionState(security, observationDate, "SUCCEEDED", null);
                 } else {
-                    String message = "Tiingo has not published the expected daily bar for " + observationDate + "; retrying on the next poll";
+                    boolean dateReturned = bars.stream().anyMatch(bar -> observationDate.equals(bar.date()));
+                    String message = dateReturned
+                            ? "Tiingo daily bar is missing a positive close or non-negative volume for " + observationDate + "; retrying on the next poll"
+                            : "Tiingo has not published the expected daily bar for " + observationDate + "; retrying on the next poll";
                     pendingDates.add(security.ticker() + ": " + message);
                     updateCollectionState(security, observationDate, "PENDING", message);
                     log.warn("Tiingo daily bar is not yet available ticker={} targetDate={}; leaving collection pending", security.ticker(), observationDate);
@@ -200,8 +203,9 @@ public class DailyCollectionService {
                 """, security.id(), Date.valueOf(date), status, detail);
     }
 
-    static boolean containsObservationDate(List<DailyBar> bars, LocalDate date) {
-        return bars.stream().anyMatch(bar -> date.equals(bar.date()));
+    static boolean containsUsableObservationDate(List<DailyBar> bars, LocalDate date) {
+        return bars.stream().anyMatch(bar -> date.equals(bar.date()) && bar.close() != null && bar.close().signum() > 0
+                && bar.volume() != null && bar.volume().signum() >= 0);
     }
 
     private int store(Security security, DailyBar bar) throws Exception {

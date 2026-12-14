@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 
 const apiBase = () => process.env.ALVESTX_API_BASE_URL ?? "http://localhost:8080";
-const getPaths = new Set(["metrics", "summary"]);
-const postPaths = new Set(["query", "export"]);
+const getPaths = new Set(["metrics", "summary", "presets", "saved-screens"]);
+const postPaths = new Set(["query", "export", "compare", "saved-screens"]);
 
 type Context = { params: Promise<{ path: string[] }> };
 
@@ -14,19 +14,32 @@ export async function POST(request: NextRequest, context: Context) {
   return proxy(request, context, "POST");
 }
 
-async function proxy(request: NextRequest, context: Context, method: "GET" | "POST") {
+export async function PUT(request: NextRequest, context: Context) {
+  return proxy(request, context, "PUT");
+}
+
+export async function DELETE(request: NextRequest, context: Context) {
+  return proxy(request, context, "DELETE");
+}
+
+async function proxy(request: NextRequest, context: Context, method: "GET" | "POST" | "PUT" | "DELETE") {
   const { path } = await context.params;
-  const operation = path.length === 1 ? path[0] : "";
-  if ((method === "GET" && !getPaths.has(operation)) || (method === "POST" && !postPaths.has(operation))) {
+  const operation = path[0] ?? "";
+  const savedScreenItemPath = path.length === 2 && path[0] === "saved-screens" && /^\d+$/.test(path[1]);
+  const simplePath = path.length === 1;
+  const allowed = method === "GET" ? simplePath && getPaths.has(operation)
+    : method === "POST" ? simplePath && postPaths.has(operation)
+      : (method === "PUT" || method === "DELETE") && savedScreenItemPath;
+  if (!allowed) {
     return NextResponse.json({ message: "Screener endpoint not found." }, { status: 404 });
   }
 
   try {
     const query = request.nextUrl.searchParams.toString();
-    const response = await fetch(`${apiBase()}/api/screener/${operation}${query ? `?${query}` : ""}`, {
+    const response = await fetch(`${apiBase()}/api/screener/${path.join("/")}${query ? `?${query}` : ""}`, {
       method,
-      headers: method === "POST" ? { "content-type": request.headers.get("content-type") ?? "application/json" } : undefined,
-      body: method === "POST" ? await request.text() : undefined,
+      headers: method === "POST" || method === "PUT" ? { "content-type": request.headers.get("content-type") ?? "application/json" } : undefined,
+      body: method === "POST" || method === "PUT" ? await request.text() : undefined,
       cache: "no-store",
     });
     const body = await response.text();

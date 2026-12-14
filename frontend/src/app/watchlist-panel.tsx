@@ -15,6 +15,7 @@ type WatchlistItem = {
   latestPriceDate: string | null;
   latestClose: number | null;
   priceProvider: string | null;
+  priceFeed: string | null;
   priceQuality: string | null;
 };
 
@@ -110,7 +111,7 @@ export default function WatchlistPanel() {
           {items.map((item) => <tr key={item.id} className={!item.active ? "inactive-row" : ""}>
             <td><a className="company-detail-link" href={`/stocks/${item.securityId}`}><div className="company-cell"><span className="ticker-icon">{item.ticker.slice(0, 1)}</span><span><b>{item.ticker}</b><small>{item.companyName} · CIK {item.secCik}</small></span></div></a></td>
             <td>{item.exchange}</td>
-            <td className="price">{item.latestClose == null ? <span className="unavailable">Not collected</span> : <><b>{new Intl.NumberFormat("en-US", { style: "currency", currency: item.currency }).format(item.latestClose)}</b><small className="price-date">{item.latestPriceDate} · {item.priceProvider}</small></>}</td>
+            <td className="price">{item.latestClose == null ? <span className="unavailable">Not collected</span> : <><b>{new Intl.NumberFormat("en-US", { style: "currency", currency: item.currency }).format(item.latestClose)}</b><small className="price-date">{item.latestPriceDate} · {item.priceProvider}{item.priceFeed ? ` · ${item.priceFeed.toUpperCase()}` : ""}</small></>}</td>
             <td><span className={`watchlist-state ${item.active ? "is-active" : "is-paused"}`}>{item.active ? "Active" : "Paused"}</span></td>
             <td><div className="watchlist-actions"><button onClick={() => void setActive(item)}>{item.active ? "Deactivate" : "Activate"}</button><button className="remove-action" aria-label={`Remove ${item.ticker}`} onClick={() => void remove(item)}><Trash2 size={14}/></button></div></td>
           </tr>)}
@@ -119,6 +120,6 @@ export default function WatchlistPanel() {
         </tbody>
       </table>
     </div>
-    <div className="panel-footer">Prices are unavailable until a configured Tiingo collection has run. SEC filings are linked to the issuer CIK.</div>
+    <div className="panel-footer">Prices are provider-reported EOD observations. Alpaca Basic prices use IEX-only data, not consolidated US-market coverage; SEC filings are linked to the issuer CIK.</div>
   </section>;
 }
